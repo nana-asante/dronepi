@@ -1,64 +1,77 @@
 # DronePi
 
-DronePi is a Flask dashboard for viewing a Raspberry Pi camera feed and downloading snapshots. It requests a 1280 × 720 MJPEG stream at 24 fps with continuous autofocus.
+Watch a Raspberry Pi camera feed, save snapshots and see live telemetry in your browser. The dashboard shows GPS fix, satellites, relative altitude, ground speed and battery readings when the controller supplies them.
 
-The **Imagery** tab is functional. Optional USB telemetry adds battery voltage and charge, GPS fix and satellite count, relative altitude and ground speed. Flight, missions and vision remain placeholders.
+DronePi currently supports camera and telemetry monitoring. Flight controls and mission planning are still placeholders.
 
-## Run on the Raspberry Pi
+## Deploy from your computer
 
-Use Raspberry Pi OS with an autofocus camera such as the Camera Module 3. From the project directory, install the system packages and start the app.
-
-```sh
-sudo apt update
-sudo apt install python3-flask python3-picamera2 python3-libcamera
-python3 app.py
-```
-
-Open http://127.0.0.1:8080 on the Pi. To view the dashboard from another computer, open an SSH tunnel on that computer, replacing the username and hostname with your own.
+Once you’ve completed the setup below, run this from any folder on your Mac or Linux computer.
 
 ```sh
-ssh -N -L 8080:127.0.0.1:8080 username@raspberrypi.local
+drone-deploy
 ```
 
-Leave the tunnel running and open http://127.0.0.1:8080 in your browser. The app listens on the Pi’s loopback interface and has no login screen.
+Open [the dashboard](http://127.0.0.1:18080). The SSH tunnel stays open in the background. Run `drone-deploy --stop` to stop the dashboard and close the tunnel.
 
-## Bench test with an APM controller
+### First time here?
 
-Remove propellers and keep the motors unpowered. Use a USB data cable and close other serial clients. Opening a USB serial connection may reset the board. Use this setup only on the bench.
+1. On the Pi, install the camera and Python packages.
 
-On the Pi, install python3-venv if needed. Keep the system camera packages visible.
+   ```sh
+   sudo apt update
+   sudo apt install python3-picamera2 python3-libcamera python3-flask python3-venv curl
+   ```
 
-```sh
-python3 -m venv --system-site-packages .venv
-.venv/bin/python -m pip install -r requirements-telemetry.txt
-ls -l /dev/serial/by-id/
-```
+2. On your computer, install Git, Python 3.9+ and OpenSSH. Clone the project and put the command on your PATH. If you already have a clone, start inside it and skip the first two lines.
 
-Set DRONE_PORT to the actual controller device. The path below is an example. DRONE_BAUD defaults to 115200. Use your previously tested rate if different.
+   ```sh
+   git clone https://github.com/nana-asante/dronepi.git
+   cd dronepi
+   mkdir -p "$HOME/.local/bin"
+   ln -s "$PWD/tools/drone-deploy" "$HOME/.local/bin/drone-deploy"
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
 
-```sh
-DRONE_PORT=/dev/ttyACM0 .venv/bin/python app.py
-```
+3. Set your own SSH login and USB device. Save these exports and the PATH line in your local shell profile, such as `~/.zshrc`, to keep them across sessions. Replace the examples with your values.
 
-The reader parses MAVLink 1 and defaults to passive listening. Omit DRONE_PORT for camera-only operation. No GPS coordinates are exposed by the dashboard.
+   ```sh
+   export DRONE_HOST=youruser@yourpi.local
+   export DRONE_PORT=/dev/ttyACM0
+   ssh "$DRONE_HOST" 'ls -l /dev/serial/by-id/'
+   ```
 
-- **Port unavailable** means the port cannot be opened. Check the path, serial permissions and other clients.
-- **Waiting for heartbeat** means the port opened but no compatible ArduPilot heartbeat has arrived. Check the baud rate.
-- **Heartbeat only** means the controller is present but no supported sensor messages have arrived in the last five seconds. A ground station may normally request streams on connection. Set DRONE_REQUEST_STREAMS=1 to enable MAVLink 1 REQUEST_DATA_STREAM for missing EXTENDED_STATUS, POSITION and EXTRA2 streams at 1 Hz. This sends up to three rounds per connection starting two seconds after a heartbeat. No flight commands or parameter writes are sent. Check fresh_messages and stream_requests (rounds sent) at /api/status.
-- **Connected** means at least one supported sensor message is fresh. Missing or stale values display as dashes. The GPS flag requires a fresh 3D fix or better.
-- **Heartbeat lost** clears all readings after five seconds without a heartbeat.
+4. Stop any old dashboard using the camera or port 8080. For a first test, run `drone-deploy --local`. Enter your Pi password if SSH asks. This works without GitHub write access.
 
-Run `python -m unittest -v` with Flask and the telemetry dependencies installed on Linux or macOS to test using a simulated serial port.
+## Working with others
 
-## Capture a snapshot
-
-Select **Capture & Download** to save the latest frame as a timestamped JPEG. The browser downloads a copy and the Pi keeps one in `captures/`. Git ignores that directory and `data/`.
-
-If the dashboard shows **Camera unavailable**, the app has no frame from the last five seconds. Check the Pi terminal for camera errors.
-
-| Request | Response |
+| Goal | Command |
 | --- | --- |
-| GET / | Dashboard |
-| GET /stream | MJPEG feed |
-| POST /capture | JPEG attachment or HTTP 503 if no recent frame is available |
-| GET /api/status | JSON with camera, link, flight controller, GPS and telemetry readings |
+| Check the selected Pi and Git changes | `drone-deploy --check` |
+| Test a committed branch on your Pi | `drone-deploy --local` |
+| Deploy main and publish to your origin | `drone-deploy "Describe your change"` |
+| Stop the dashboard | `drone-deploy --stop` |
+
+For shared development, work on a branch, commit your changes and test with `--local`. Open a pull request for review. After it merges, switch to main and run `git pull --ff-only` before deploying.
+
+On main, the command asks before committing tracked edits and staged files. Add new files individually with `git add path/to/file`. Review changes for private information before publishing. If the remote has new commits, the command stops so you can integrate them first.
+
+The command sends the selected commit over SSH, runs simulated telemetry tests on the Pi, restarts the dashboard and checks its status endpoint. Only then does it push to origin/main. If GitHub rejects the push, the Pi can be ahead of GitHub. A successful dashboard check confirms the web app responds. Check the actual sensor readings separately.
+
+## Where your files go
+
+The Pi keeps deployments in `~/.local/share/dronepi/releases/`. The `current` link points to the latest successful deployment. Each commit gets its own environment. Old releases remain available for recovery and consume disk space.
+
+**Capture & Download** saves a JPEG in your browser and a copy in `~/.local/share/dronepi/captures/`. Updates preserve captures and data. Your original project directory stays untouched.
+
+## Hardware and troubleshooting
+
+The tested setup uses a Raspberry Pi 5, an IMX708 camera and an APM-compatible controller running ArduCopter 3.2.1 over USB. For bench testing, remove propellers and leave motor power disconnected. Opening USB can reset the controller.
+
+- **No dashboard** — Check SSH access and stop any previous server or tunnel. The Pi needs a working systemd user session. To see logs, run `journalctl --user -u dronepi-dashboard -n 40` on the Pi.
+- **Port unavailable** — Check the USB cable, device path and serial permissions. Close other serial clients.
+- **Heartbeat only** — The controller is responding, but no supported sensor messages are fresh. The launcher requests missing MAVLink 1 streams at 1 Hz. Set `DRONE_REQUEST_STREAMS=0` to listen passively.
+- **Missing readings** — Dashes indicate unknown or stale values. [Live status](http://127.0.0.1:18080/api/status) lists the message types received in the last five seconds.
+- **Camera unavailable** — Check the camera logs. Power down the Pi before checking the ribbon cable.
+
+Defaults are `DRONE_HOST=dronepi@dronepi.local`, `DRONE_PORT=/dev/ttyACM0`, `DRONE_BAUD=115200` and `DRONE_LOCAL_PORT=18080`. Use an SSH config alias for custom keys or SSH ports. The dashboard listens only on the Pi’s loopback interface. After a reboot, deploy again to start a new session.

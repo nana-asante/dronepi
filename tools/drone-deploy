@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Install a Git snapshot on a Pi and forward its dashboard over SSH."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, capture=False, **kwargs):
+    result = sp.run(args, cwd=ROOT, check=True, stdout=sp.PIPE if capture else None, **kwargs)
+    return result.stdout.decode().strip() if capture else None
+
+
+def git(*args):
+    return run("git", *args, capture=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("message", nargs="?", default="Update DronePi dashboard")
+    parser.add_argument("--local", action="store_true", help="Deploy committed HEAD without publishing")
+    parser.add_argument("--check", action="store_true", help="Show settings and changes without deploying")
+    parser.add_argument("--stop", action="store_true", help="Stop this dashboard and close its SSH tunnel")
+    args = parser.parse_args()
+    host = os.getenv("DRONE_HOST", "dronepi@dronepi.local")
+    device = os.getenv("DRONE_PORT", "/dev/ttyACM0")
+    baud = int(os.getenv("DRONE_BAUD", "115200"))
+    port = int(os.getenv("DRONE_LOCAL_PORT", "18080"))
+    request = os.getenv("DRONE_REQUEST_STREAMS", "1")
+    if (not re.fullmatch(r"[\w][\w.@-]*", host) or not 1 <= port <= 65535
+            or baud <= 0 or request not in ("0", "1") or not device.startswith("/dev/")):
+        sys.exit("Check your DRONE_* settings.")
+    url = f"http://127.0.0.1:{port}"
+    print(f"{ROOT} → {host}   {device} at {baud}   {url}", flush=True)
+    if args.check:
+        print(git("status", "--short", "--branch"))
+        return
+    key = hashlib.sha256(f"{host}:{port}".encode()).hexdigest()[:12]
+    folder = Path.home()/".ssh"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    ssh = ["ssh", "-S", str(folder/f"dronepi-{key}")]
+    def control(action):
+        return sp.run([*ssh, "-O", action, host], stderr=sp.DEVNULL).returncode == 0
+    if args.stop:
+        run(*ssh, host, "systemctl --user stop dronepi-dashboard.service || true")
+        control("exit")
+        return
+    if git("ls-files", "--others", "--exclude-standard"):
+        run("git", "status", "--short")
+        sys.exit("Review new files. Use git add <file> for each intended file or update .gitignore.")
+    if args.local:
+        if git("status", "--porcelain"):
+            sys.exit("Commit changes before using --local.")
+    else:
+        if git("branch", "--show-current") != "main":
+            sys.exit("Publish from main only. Use --local for a committed feature branch.")
+        run("git", "fetch", "origin", "main")
+        if git("rev-parse", "HEAD") != git("rev-parse", "FETCH_HEAD"):
+            if git("merge-base", "HEAD", "FETCH_HEAD") != git("rev-parse", "FETCH_HEAD"):
+                sys.exit("GitHub has new commits. Review and integrate them before deploying.")
+        if git("status", "--porcelain"):
+            run("git", "status", "--short")
+            run("git", "diff", "--stat", "HEAD")
+            if input("Commit all tracked edits and staged files for publication? [y/N] ").lower() != "y":
+                sys.exit("Cancelled.")
+            run("git", "commit", "-am", args.message)
+    rev = git("rev-parse", "HEAD")
+    remote = (ROOT/"tools/install-pi.sh").read_text()
+    command = shlex.join(["bash", "-c", remote, "dronepi", rev, device, str(baud), request])
+    started = not control("check")
+    if started:
+        run(*ssh, "-M", "-fNT", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+            "-L", f"127.0.0.1:{port}:127.0.0.1:8080", host)
+    try:
+        with tempfile.TemporaryFile() as archive:
+            run("git", "archive", "--format=tar.gz", rev, stdout=archive)
+            archive.seek(0)
+            run(*ssh, host, command, stdin=archive)
+    except BaseException:
+        if started:
+            control("exit")
+        raise
+    print(f"Pi verified at {rev[:8]}. Open {url}", flush=True)
+    if not args.local:
+        run("git", "push", "origin", f"{rev}:refs/heads/main")
+        if git("ls-remote", "origin", "refs/heads/main").split()[0] != rev:
+            sys.exit("Remote main changed. Check GitHub.")
+        print("GitHub main verified.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except sp.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} failed (exit {error.returncode}). See the message above.")
