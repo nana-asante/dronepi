@@ -40,11 +40,11 @@ Set DRONE_PORT to the actual controller device. The path below is an example. DR
 DRONE_PORT=/dev/ttyACM0 .venv/bin/python app.py
 ```
 
-The reader parses MAVLink 1 and sends no requests or commands. Omit DRONE_PORT for camera-only operation. No GPS coordinates are exposed by the dashboard.
+The reader parses MAVLink 1 and defaults to passive listening. Omit DRONE_PORT for camera-only operation. No GPS coordinates are exposed by the dashboard.
 
 - **Port unavailable** means the port cannot be opened. Check the path, serial permissions and other clients.
 - **Waiting for heartbeat** means the port opened but no compatible ArduPilot heartbeat has arrived. Check the baud rate.
-- **Heartbeat only** means the controller is present but no supported sensor messages have arrived in the last five seconds. A ground station may normally request streams on connection. This reader does not.
+- **Heartbeat only** means the controller is present but no supported sensor messages have arrived in the last five seconds. A ground station may normally request streams on connection. Set DRONE_REQUEST_STREAMS=1 to enable MAVLink 1 REQUEST_DATA_STREAM for missing EXTENDED_STATUS, POSITION and EXTRA2 streams at 1 Hz. This sends up to three rounds per connection starting two seconds after a heartbeat. No flight commands or parameter writes are sent. Check fresh_messages and stream_requests (rounds sent) at /api/status.
 - **Connected** means at least one supported sensor message is fresh. Missing or stale values display as dashes. The GPS flag requires a fresh 3D fix or better.
 - **Heartbeat lost** clears all readings after five seconds without a heartbeat.
 

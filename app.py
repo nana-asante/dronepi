@@ -10,7 +10,8 @@ CAPTURES = Path(__file__).parent / "captures"
 CAPTURES.mkdir(exist_ok=True)
 
 camera = None
-monitor = Telemetry(os.getenv("DRONE_PORT"), int(os.getenv("DRONE_BAUD", "115200")))
+monitor = Telemetry(os.getenv("DRONE_PORT"), int(os.getenv("DRONE_BAUD", "115200")),
+                    request_streams=os.getenv("DRONE_REQUEST_STREAMS") == "1")
 
 
 @app.route("/")

@@ -1,4 +1,4 @@
-"""Passive MAVLink 1 monitor for a single ArduPilot USB connection."""
+"""MAVLink 1 monitor for a single ArduPilot USB connection."""
 import logging
 import math
 import threading
@@ -6,7 +6,8 @@ import time
 
 
 class Telemetry:
-    def __init__(self, port=None, baud=115200):
+    def __init__(self, port=None, baud=115200, request_streams=False):
+        self.request_streams = request_streams
         self.port = port
         self.baud = baud
         self._lock = threading.Lock()
@@ -20,6 +21,8 @@ class Telemetry:
             self.source = None
             self.last = None
             self.values = {}
+            self.attempts = 0
+            self.next_request = None
 
     def start(self):
         if self.port:
@@ -41,8 +44,9 @@ class Telemetry:
             return
         while not self._stop.is_set():
             try:
-                with serial.Serial(self.port, self.baud, timeout=0.3, exclusive=True) as link:
+                with serial.Serial(self.port, self.baud, timeout=0.3, write_timeout=1, exclusive=True) as link:
                     decoder = mav.MAVLink(None)
+                    sender = mav.MAVLink(link, srcSystem=254, srcComponent=190)
                     decoder.robust_parsing = True
                     self._reset("Waiting for heartbeat")
                     while not self._stop.is_set():
@@ -50,10 +54,35 @@ class Telemetry:
                         if chunk:
                             for msg in decoder.parse_buffer(chunk) or ():
                                 self.accept(msg, time.monotonic())
+                        if self.request_streams:
+                            self._subscribe(sender, time.monotonic())
             except (OSError, ValueError) as exc:
                 logging.warning("Telemetry unavailable: %s", exc)
                 self._reset("Port unavailable")
                 self._stop.wait(5)
+
+    def _subscribe(self, sender, now):
+        # ArduCopter 3.2.1 groups SYS_STATUS and GPS_RAW_INT together.
+        from pymavlink.dialects.v10 import ardupilotmega as mav
+        groups = {
+            mav.MAV_DATA_STREAM_EXTENDED_STATUS: ("SYS_STATUS", "GPS_RAW_INT"),
+            mav.MAV_DATA_STREAM_POSITION: ("GLOBAL_POSITION_INT",),
+            mav.MAV_DATA_STREAM_EXTRA2: ("VFR_HUD",),
+        }
+        with self._lock:
+            if (self.next_request is None or now < self.next_request or
+                    self.attempts >= 3 or now - self.last > 5):
+                return
+            missing = [group for group, names in groups.items()
+                       if not any(name in self.values and now - self.values[name][0] <= 5
+                                  for name in names)]
+            if not missing:
+                return
+            target = self.source
+            self.attempts += 1
+            self.next_request = now + 10
+        for group in missing:
+            sender.request_data_stream_send(*target, group, 1, 1)
 
     def accept(self, msg, now):
         kind = msg.get_type()
@@ -68,6 +97,8 @@ class Telemetry:
                 if self.last is None or now - self.last > 5:
                     self.values.clear()
                     self.source = source
+                    self.attempts = 0
+                    self.next_request = now + 2
                 if source == self.source:
                     self.last = now
                 return
@@ -104,4 +135,6 @@ class Telemetry:
             elif self.last is not None:
                 state = "Heartbeat lost"
             return dict(flight_controller=online, gps=data.get("fix", 0) >= 3,
-                        link=state, telemetry=data)
+                        link=state, telemetry=data, stream_requests=self.attempts,
+                        fresh_messages=sorted(name for name, (stamp, _) in self.values.items()
+                                              if online and now - stamp <= 5))

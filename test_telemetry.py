@@ -61,3 +61,28 @@ class MonitorTest(unittest.TestCase):
             self.assertIsNone(data["telemetry"]["battery_pct"])
             self.assertIsNone(data["telemetry"]["voltage_v"])
             self.assertFalse(select.select([master], [], [], .1)[0])
+
+    def test_stream_requests(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        monitor = Telemetry(os.ttyname(slave), request_streams=True)
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        for _ in range(60):
+            if monitor.snapshot()["link"] == "Waiting for heartbeat":
+                break
+            time.sleep(.05)
+        os.write(master, self.heartbeat.pack(self.tx))
+        self.assertTrue(select.select([master], [], [], 4)[0])
+        time.sleep(.1)
+        packets = mav.MAVLink(None).parse_buffer(os.read(master, 1024))
+        self.assertEqual([p.req_stream_id for p in packets], [2, 6, 11])
+        for p in packets:
+            self.assertEqual(p.get_type(), "REQUEST_DATA_STREAM")
+            self.assertEqual((p.target_system, p.target_component, p.req_message_rate,
+                              p.start_stop), (1, 1, 1, 1))
+        os.write(master, self.gps.pack(self.tx))
+        time.sleep(.5)
+        self.assertTrue(monitor.snapshot()["gps"])
+        self.assertEqual(monitor.snapshot()["fresh_messages"], ["GPS_RAW_INT"])
