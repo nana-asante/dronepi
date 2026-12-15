@@ -40,8 +40,17 @@
             </div>
             <div>
                 <label>Flight controller</label>
-                <strong>Disconnected</strong>
+                <strong id="link">Checking…</strong>
             </div>
+        </section>
+
+        <section class="metrics readings" aria-label="Telemetry">
+            <div><label>Battery voltage</label><strong id="voltage_v">—</strong></div>
+            <div><label>Battery estimate</label><strong id="battery_pct">—</strong></div>
+            <div><label>GPS fix</label><strong id="fix">—</strong></div>
+            <div><label>Satellites</label><strong id="satellites">—</strong></div>
+            <div><label>Relative altitude</label><strong id="relative_alt_m">—</strong></div>
+            <div><label>Ground speed</label><strong id="speed_mps">—</strong></div>
         </section>
 
         <section class="viewer">
@@ -64,12 +73,31 @@
     </main>
 
     <script>
+        function readings({link, telemetry = {}}) {
+            document.getElementById("link").textContent = link;
+            const formats = {
+                voltage_v: v => v.toFixed(2) + " V",
+                battery_pct: v => v + "%",
+                fix: v => ["No GPS", "No fix", "2D", "3D"][v] || "3D+",
+                satellites: String,
+                relative_alt_m: v => v.toFixed(1) + " m",
+                speed_mps: v => v.toFixed(1) + " m/s"
+            };
+            for (const [key, format] of Object.entries(formats)) {
+                const value = telemetry[key];
+                document.getElementById(key).textContent =
+                    Number.isFinite(value) ? format(value) : "—";
+            }
+        }
+
         async function updateStatus() {
             const status = document.getElementById("status");
 
             try {
-                const response = await fetch("/api/status");
+                const response = await fetch("/api/status", {signal: AbortSignal.timeout(4000), cache: "no-store"});
+                if (!response.ok) throw new Error("Status unavailable");
                 const data = await response.json();
+                readings(data);
 
                 status.textContent = data.camera
                     ? "● Camera online"
@@ -79,13 +107,16 @@
                     ? "#75ce95"
                     : "#e47777";
             } catch {
+                readings({link: "Dashboard offline"});
+                status.style.color = "#e47777";
                 status.textContent = "Disconnected";
                 status.style.color = "#e47777";
+            } finally {
+                setTimeout(updateStatus, 1000);
             }
         }
 
         updateStatus();
-        setInterval(updateStatus, 2000);
     </script>
 
 </body>

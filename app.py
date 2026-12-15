@@ -1,7 +1,8 @@
 from flask import Flask, Response, render_template, send_file
 from datetime import datetime
 from pathlib import Path
-from camera import DroneCamera
+import os
+from telemetry import Telemetry
 
 app = Flask(__name__)
 
@@ -9,6 +10,7 @@ CAPTURES = Path(__file__).parent / "captures"
 CAPTURES.mkdir(exist_ok=True)
 
 camera = None
+monitor = Telemetry(os.getenv("DRONE_PORT"), int(os.getenv("DRONE_BAUD", "115200")))
 
 
 @app.route("/")
@@ -44,14 +46,15 @@ def capture():
 @app.route("/api/status")
 def status():
     return {
-        "camera": camera.get_frame() is not None,
-        "flight_controller": False,
-        "gps": False
+        "camera": camera is not None and camera.get_frame() is not None,
+        **monitor.snapshot()
     }
 
 
 if __name__ == "__main__":
+    from camera import DroneCamera
     camera = DroneCamera()
+    monitor.start()
 
     try:
         app.run(
@@ -61,4 +64,5 @@ if __name__ == "__main__":
             debug=False
         )
     finally:
+        monitor.stop()
         camera.stop()

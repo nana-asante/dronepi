@@ -153,3 +153,6 @@ strong {
         grid-template-columns: repeat(2, 1fr);
     }
 }
+
+.readings { grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); }
+.readings strong { font-variant-numeric: tabular-nums; }
