@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(*args, capture=False, **kwargs):
-    result = sp.run(args, cwd=ROOT, check=True, stdout=sp.PIPE if capture else None, **kwargs)
+    result = sp.run(args, cwd=ROOT, check=True, stdout=sp.PIPE if capture else kwargs.pop("stdout", None), **kwargs)
     return result.stdout.decode().strip() if capture else None
 
 
