@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>DronePi</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+    <aside>
+        <h2>DronePi</h2>
+        <nav>
+            <button disabled>Flight</button>
+            <button disabled>Missions</button>
+            <button class="active">Imagery</button>
+            <button disabled>Analysis</button>
+        </nav>
+        <small>Development build</small>
+    </aside>
+
+    <main>
+        <header>
+            <h1>Imagery</h1>
+            <span id="status">Connecting...</span>
+        </header>
+
+        <section class="metrics">
+            <div>
+                <label>Camera</label>
+                <strong>IMX708</strong>
+            </div>
+            <div>
+                <label>Resolution</label>
+                <strong>1280 × 720</strong>
+            </div>
+            <div>
+                <label>Target frame rate</label>
+                <strong>24 FPS</strong>
+            </div>
+            <div>
+                <label>Flight controller</label>
+                <strong>Disconnected</strong>
+            </div>
+        </section>
+
+        <section class="viewer">
+            <div class="viewer-header">
+                <span>CAM 01</span>
+                <span>LIVE FEED</span>
+            </div>
+
+            <img src="/stream" alt="Live camera feed">
+
+            <div class="toolbar">
+                <span>Continuous autofocus</span>
+                <form action="/capture" method="post">
+                    <button class="capture">
+                        Capture & Download
+                    </button>
+                </form>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        async function updateStatus() {
+            const status = document.getElementById("status");
+
+            try {
+                const response = await fetch("/api/status");
+                const data = await response.json();
+
+                status.textContent = data.camera
+                    ? "● Camera online"
+                    : "● Camera unavailable";
+
+                status.style.color = data.camera
+                    ? "#75ce95"
+                    : "#e47777";
+            } catch {
+                status.textContent = "Disconnected";
+                status.style.color = "#e47777";
+            }
+        }
+
+        updateStatus();
+        setInterval(updateStatus, 2000);
+    </script>
+
+</body>
+</html>
