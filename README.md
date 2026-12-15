@@ -6,7 +6,7 @@ DronePi currently supports camera and telemetry monitoring. Flight controls and 
 
 ## Deploy from your computer
 
-Once you’ve completed the setup below, run this from any folder on your Mac or Linux computer.
+After setup, run one command from any folder on your Mac or Linux computer. On `main`, it brings in teammates’ changes, deploys the combined code to your Pi and publishes your changes after the dashboard responds.
 
 ```sh
 drone-deploy
@@ -52,11 +52,23 @@ Open [the dashboard](http://127.0.0.1:18080). The SSH tunnel stays open in the b
 | Deploy main and publish to your origin | `drone-deploy "Describe your change"` |
 | Stop the dashboard | `drone-deploy --stop` |
 
-For shared development, work on a branch, commit your changes and test with `--local`. Open a pull request for review. After it merges, switch to main and run `git pull --ff-only` before deploying.
+### A teammate pushed changes
 
-On main, the command asks before committing tracked edits and staged files. Add new files individually with `git add path/to/file`. Review changes for private information before publishing. If the remote has new commits, the command stops so you can integrate them first.
+Run `drone-deploy` on `main`. No separate pull is needed. If you have no changes of your own, the command skips the push.
 
-The command sends the selected commit over SSH, runs simulated telemetry tests on the Pi, restarts the dashboard and checks its status endpoint. Only then does it push to origin/main. If GitHub rejects the push, the Pi can be ahead of GitHub. A successful dashboard check confirms the web app responds. Check the actual sensor readings separately.
+### You edited files too
+
+Review your edits and add any new files with `git add path/to/file`. The command asks before committing tracked edits and staged files. It saves that commit locally before merging GitHub’s changes, so your work stays in Git even if deployment fails.
+
+If Git can combine the changes automatically, deployment continues. **A conflict stops deployment and publication.** In your project folder, run `git status`, edit each conflicting file, then run `git add path/to/file` for each one. Run `git commit` to finish the merge and `drone-deploy` to retry. To cancel the merge and keep your local commit, run `git merge --abort`.
+
+### You want a code review first
+
+Commit your changes on a feature branch and run `drone-deploy --local`. This tests the current commit on your Pi without fetching or publishing. Open a pull request. Once it merges, switch to `main` and run `drone-deploy`.
+
+### What gets checked
+
+The Pi runs simulated telemetry tests, restarts the dashboard and checks its status endpoint. Check sensor readings separately. If someone pushes during deployment, Git can reject your push. Run `drone-deploy` again to include their changes. The command never force-pushes.
 
 ## Where your files go
 

@@ -61,18 +61,32 @@ def main():
     else:
         if git("branch", "--show-current") != "main":
             sys.exit("Publish from main only. Use --local for a committed feature branch.")
+        for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"):
+            if (ROOT / git("rev-parse", "--git-path", marker)).exists():
+                sys.exit("Finish or abort the current Git operation before deploying.")
         run("git", "fetch", "origin", "main")
-        if git("rev-parse", "HEAD") != git("rev-parse", "FETCH_HEAD"):
-            if git("merge-base", "HEAD", "FETCH_HEAD") != git("rev-parse", "FETCH_HEAD"):
-                sys.exit("GitHub has new commits. Review and integrate them before deploying.")
+        incoming = git("rev-parse", "FETCH_HEAD")
         if git("status", "--porcelain"):
             run("git", "status", "--short")
             run("git", "diff", "--stat", "HEAD")
             if input("Commit all tracked edits and staged files for publication? [y/N] ").lower() != "y":
                 sys.exit("Cancelled.")
             run("git", "commit", "-am", args.message)
+        if git("status", "--porcelain"):
+            sys.exit("Working files changed during commit. Review them before deploying.")
+        if git("merge-base", "HEAD", incoming) != incoming:
+            print("Integrating changes from origin/main...", flush=True)
+            try:
+                run("git", "merge", "--ff", "--no-edit", "--no-autostash",
+                    "--no-overwrite-ignore", incoming)
+            except sp.CalledProcessError:
+                if (ROOT / git("rev-parse", "--git-path", "MERGE_HEAD")).exists():
+                    sys.exit(f"Merge paused in {ROOT}. Resolve conflicts, git add the resolved "
+                             "files and run git commit, or run git merge --abort. "
+                             "Nothing deployed or pushed.")
+                raise
     rev = git("rev-parse", "HEAD")
-    remote = (ROOT/"tools/install-pi.sh").read_text()
+    remote = git("show", f"{rev}:tools/install-pi.sh")
     command = shlex.join(["bash", "-c", remote, "dronepi", rev, device, str(baud), request])
     started = not control("check")
     if started:
@@ -89,7 +103,8 @@ def main():
         raise
     print(f"Pi verified at {rev[:8]}. Open {url}", flush=True)
     if not args.local:
-        run("git", "push", "origin", f"{rev}:refs/heads/main")
+        if rev != incoming:
+            run("git", "push", "origin", f"{rev}:refs/heads/main")
         if git("ls-remote", "origin", "refs/heads/main").split()[0] != rev:
             sys.exit("Remote main changed. Check GitHub.")
         print("GitHub main verified.")
