@@ -50,6 +50,23 @@ No hardware is needed for Simulation. For live telemetry, camera video, and benc
 - **Cameras & 3D spatial view:** Switch mounts (`Up 12°`, `Level`, `Down 18°`, `Belly 45°`, `Belly 90°`). Spatial view (`02`) renders Solid/Cloud in sim or single-frame relative depth (`depth.onnx`) on live Pi frames (visualization only, not metric range).
 - **Maps & Flight recorder:** Switch between `Offline` (bundled TIGER/Line 2024 Tennessee county roads), `TN aerial`, `Aerial`, `Streets`, and `Local` grid. Use **Pause**, **● Record**, **CSV** export, or **Logs → Load example** to scrub recorded runs and export silent WebM clips.
 
+### Direct Command Keywords
+
+The command bar (press **/** to focus) and **Hands-free** voice mode accept these direct keywords without Ollama (1–2 steps execute on **Enter**; 3+ steps or `preview ...` wait for review):
+
+| Category | Accepted Keywords & Aliases | Notes & Limits |
+| --- | --- | --- |
+| **Launch & Land** | `take off`, `takeoff`, `lift off`, `launch`, `land`, `land here`, `touch down`, `return home`, `return to launch`, `rtl` | Default takeoff is `1 m` (`take off to 3 m` up to `20 m`). `rtl` returns at current height. |
+| **Body Move** | `forward`, `forwards`, `ahead`, `straight`, `back`, `backward`, `backwards`, `left`, `right` (with optional `fly`, `go`, `move`, `strafe`, `head`, `travel`, `drift`) | Up to `50 m` per move (within `±50 m` bounds). |
+| **Compass Move** | `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west`, `northwest` (`north-east` etc.) | Moves along fixed compass bearing up to `50 m` (e.g. `fly west 2 m`). |
+| **Altitude** | `climb`, `rise`, `ascend`, `up`, `go up`, `fly up`, `descend`, `lower`, `down`, `go down`, `fly down`, `altitude`, `set altitude to` | Use `to <N>` / `at <N>` for target height (`0–20 m`), or `<verb> <N>` / `by <N>` for relative change. |
+| **Turn & Heading** | `turn`, `yaw`, `rotate`, `spin` + `left` / `right` / `clockwise` / `counterclockwise` (`anticlockwise`); `face`, `turn to`, `heading`, `set heading to` | Bare turn defaults to `45°`, `slightly`/`a little`/`a bit` = `15°`, `turn around` = `180°`, `spin` = `360°`. `face <bearing or 0–360>`. |
+| **Hold & Cruise** | `hover`, `wait`, `hold`, `hold position`, `pause`, `stay put`, `stay here`; `keep going <dir>`, `keep moving <dir>`, `continue turning <left/right>`, `<dir> until stop` | Bare hold = `3 s` (`for 0.1–60 s`). Cruise holds motion 1 s clear of obstacles until `stop`. |
+| **Shapes & Orbit** | `fly a <N> meter square [clockwise/counterclockwise]`; `circle` / `orbit` / `inspect` / `fly around` / `survey` + `[nearest/left/right] building / hangar / warehouse` | Square expands to 8 steps. Inspection climbs to ≥ `12 m` around a visible building; append `then return home and land`. |
+| **Chaining & Units** | Separate steps with `,`, `;`, `.`, `then`, `and`, `and then`, `after that`, `followed by`, or pasted newlines (max **12 steps** / **1,200 chars**) | Accepts `m`, `meters`, `ft`/`feet`, `in`/`inches`, `yd`/`yards`, `mi`/`miles`, `deg`/`°`, `s`/`seconds`, number words (`one`–`three hundred`), and `half` / `point`. |
+| **Preview & Dialogue** | `preview`, `plan`, `run plan`, `stop`, `cancel`, `abort`, `halt`, `status`, `report`, `repeat`, `again`, `more`, `less`, `make it <N>`, `stop listening`, `what do you see?` | `more`/`less` adjusts a preview or repeats/reverses `0.5 m` / `0.25 m` nudges (`45°` / `15°` turns). `what do you see?` uses local Ollama (`qwen3-vl:2b`). |
+| **Flight Test Bar** | `status`, `report`, `drift`, `am i drifting`, `position hold`, `read controller`, `read parameters`, `save frame`, `capture`, `snapshot`, `watch camera`, `help`, `stop` | Route strings on `/#flight` stay **local preview only** on the GPS map and never move the aircraft. |
+
 *(Simulation dynamics use representative F450 defaults — 5 m/s cruise, 1 m/s² accel, 2.5 m/s climb, 1.5 m/s descent, 45° tilt — not measured thrust curves or ArduCopter SITL physics.)*
 
 ---
