@@ -1,0 +1,79 @@
+#!/bin/zsh
+# Launch or tunnel the local F450 bench cockpit, or install loopback bench routes onto the Pi.
+set -eu
+set -o pipefail
+umask 077
+
+cd "${0:A:h}/.."
+if [[ -f .env ]]; then
+  set -a
+  source .env
+  set +a
+fi
+
+export SSH_ASKPASS="$PWD/tools/f450-password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+sock="$HOME/.ssh/f450-bench-%C"
+host="${DRONE_HOST:-dronepi@10.42.0.1}"
+remote=(/usr/bin/ssh -o ControlMaster=auto -o ControlPersist=120 -o ControlPath="$sock" -o HostKeyAlias=dronepi.local -o StrictHostKeyChecking=yes -o ConnectTimeout=6 "$host")
+
+case "${1:-}" in
+open)
+  if ! curl -fs --max-time 2 http://127.0.0.1:18747/ | grep -q 'Flight deck'; then
+    export DRONE_BRIDGE_PORT=18080
+    if [[ -z "${DRONE_CONNECT_HELPER:-}" && -d /Applications/F450.app ]]; then
+      export DRONE_CONNECT_HELPER="/Applications/F450.app"
+    fi
+    py="${DRONE_PYTHON:-}"
+    if [[ -z "$py" ]]; then
+      if [[ -x .venv/bin/python ]]; then
+        py=.venv/bin/python
+      elif [[ -x venv/bin/python ]]; then
+        py=venv/bin/python
+      else
+        py=python3
+      fi
+    fi
+    mkdir -p data
+    nohup "$py" -m flask --app app run --host 127.0.0.1 --port 18747 </dev/null >data/cockpit.log 2>&1 &!
+    for i in {1..40}; do
+      if curl -fs --max-time 1 http://127.0.0.1:18747/ | grep -q 'Flight deck'; then break; fi
+      sleep .25
+    done
+    curl -fs --max-time 2 http://127.0.0.1:18747/ | grep -q 'Flight deck'
+  fi
+  open 'http://127.0.0.1:18747/#flight'
+  exit ;;
+connect)
+  if ! curl -fs --max-time 2 http://127.0.0.1:18080/api/status >/dev/null; then
+    /usr/bin/ssh -o HostKeyAlias=dronepi.local -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ConnectTimeout=6 -fNT -L 127.0.0.1:18080:127.0.0.1:8080 "$host"
+  fi
+  curl -fs --max-time 3 http://127.0.0.1:18080/api/status | python3 -c 'import json,sys,pathlib; print("ready" if json.load(sys.stdin).get("bench_ready") and pathlib.Path("data/bench.key").exists() else "setup")'
+  exit ;;
+install) ;;
+*) exit 2 ;;
+esac
+
+stage=$("${remote[@]}" 'set -e; systemctl is-active -q farmdashboard; cd ~/.local/share/dronepi/wireless/bundle; test -f site/app.py; mktemp -d bench.XXXXXXXX')
+[[ "$stage" =~ '^bench\.[a-zA-Z0-9]{8}$' ]] || exit 1
+mkdir -p data
+if [[ ! -s data/bench.key ]]; then openssl rand -hex 32 > data/bench.key; fi
+COPYFILE_DISABLE=1 tar cf - app.py telemetry.py controller_params.py tools/stage_bench.py data/bench.key | "${remote[@]}" "cd ~/.local/share/dronepi/wireless/bundle/$stage && umask 077 && tar xf - && python3 tools/stage_bench.py ."
+"$SSH_ASKPASS" | "${remote[@]}" "cd ~/.local/share/dronepi/wireless/bundle/$stage && sudo -S -p '' -v && bash -ec '
+rollback() {
+  echo Restoring previous dashboard
+  for file in app.py telemetry.py controller_params.py data/bench.key; do
+    if test -f backup/\${file##*/}; then cp backup/\${file##*/} ../site/\$file; else mv ../site/\$file . || true; fi
+  done
+  sudo -n systemctl restart farmdashboard
+}
+trap rollback ERR
+umask 077
+cp app.py telemetry.py controller_params.py ../site/
+install -m600 data/bench.key ../site/data/bench.key
+sudo -n systemctl restart farmdashboard
+for i in {1..30}; do
+  if curl -fs --max-time 2 http://127.0.0.1:8080/api/status | grep -Eq \"bench_ready[^:]*: *true\"; then echo Bench endpoint installed; exit 0; fi
+  sleep 1
+done
+false
+'"

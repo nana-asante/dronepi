@@ -1,0 +1,7 @@
+#!/bin/bash
+set -eu
+for id in $(nmcli -g UUID connection show); do
+  [[ $(nmcli -g connection.type connection show uuid "$id") == 802-11-wireless ]] || continue
+  [[ $(nmcli -g 802-11-wireless.mode connection show uuid "$id") != ap ]] || continue
+  printf '%s    %s\n' "$id" "$(nmcli -g connection.id connection show uuid "$id")"
+done

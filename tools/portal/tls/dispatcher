@@ -1,0 +1,4 @@
+#!/bin/bash
+if [[ $1 == wlan0 && $2 == up && ${CONNECTION_UUID:-} == "$(cat /etc/f450-tls/home)" ]]; then
+    systemctl start --no-block f450-cert.service
+fi

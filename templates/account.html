@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>F450 · Pilot account</title>
+<style>
+*{box-sizing:border-box}body{background:#101316;color:#f6f7f8;margin:0;font:15px/1.45 system-ui;display:grid;place-items:center;min-height:100vh;color-scheme:dark}main{width:min(440px,100%);padding:28px}header{font:700 13px monospace;color:#ff9626;letter-spacing:2px}h1{font-size:29px;letter-spacing:-1px;margin:12px 0}p{color:#b6bfc6}label{display:block;margin:15px 0 5px;font-weight:550}input:not([type=checkbox]),button{width:100%;padding:12px;font:inherit;border-radius:6px;border:1px solid #49515a;background:#191d21;color:white}input{accent-color:#ff9626}input:focus{outline:2px solid #ff9626}button{margin-top:14px;background:#ff9626;color:#191107;cursor:pointer;font-weight:700;border:none}a{display:block;text-align:center;color:#ddd;margin-top:16px}[role=alert]{color:#ff9282}.quiet{background:#282e34;color:white}
+</style>
+<main>
+<header>F450 &nbsp; / &nbsp; FLIGHT DECK</header>
+<h1>{{ 'Set up your account' if setup else 'Pilot account' if editing else 'Welcome back' }}</h1>
+{% if setup %}<p>Verify the current farmer account once using the website password in FarmDrone Access.txt. Choose your own login below.</p>{% elif editing %}<p>Saving a new password signs out all other devices.</p>{% endif %}
+{% if error %}<p role="alert">{{error}}</p>{% endif %}
+<form action="/account" method="post">
+<input type="hidden" name="action" value="{{ 'setup' if setup else 'edit' if editing else 'login' }}">
+{% if setup or editing %}
+<label for="current">{{'Current farmer website password' if setup else 'Current password'}}</label>
+<input type="password" id="current" name="current" autocomplete="current-password" required>
+{% endif %}
+<label for="username">Username</label><input id="username" name="username" value="{{username}}" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="40" required>
+<label for="password">{{'New password · 6+ characters' if setup or editing else 'Password'}}</label>
+<input type="password" id="password" name="password" maxlength="256" required {% if setup or editing %}minlength="6" autocomplete="new-password"{% else %}autocomplete="current-password"{% endif %}>
+{% if setup or editing %}<label for="confirm">Repeat new password</label><input type="password" id="confirm" name="confirm" autocomplete="new-password" required>{% endif %}
+<label><input type="checkbox" name="remember" value="yes" checked> Remember this device for 30 days</label>
+<button>{{'Create account' if setup else 'Save changes' if editing else 'Sign in'}} →</button>
+</form>
+{% if editing %}<form action="/account" method="post"><button class="quiet" name="action" value="logout">Sign out on this device</button></form><a href="/#flight">Return to cockpit</a>{% endif %}
+</main></html>

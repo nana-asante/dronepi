@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+read -r password
+read -r host
+read -r home
+read -r token
+[[ "$host" =~ ^[a-z0-9-]{1,63}\.duckdns\.org$ && "$home" =~ ^[0-9A-Fa-f-]{36}$ && "$token" =~ ^[a-zA-Z0-9-]{20,128}$ ]]
+bash profiles | cut -d' ' -f1 | grep -Fx "$home" >/dev/null
+printf '%s\n' "$password" | sudo -S -p '' -v
+unset password
+dir=/etc/f450-tls
+sudo -n install -d -m700 "$dir"
+for name in host home token; do
+  printf '%s\n' "${!name}" | sudo -n install -m600 /dev/stdin "$dir/$name"
+done
+unset token
+sudo -n install -m700 check dns-hook first "$dir/"
+sudo -n install -m755 dispatcher /etc/NetworkManager/dispatcher.d/92-f450-certificate
+sudo -n install -m644 f450-cert.service f450-cert.timer /etc/systemd/system/
+echo "Waiting for initial certificate on home Wi-Fi" | sudo -n install -m644 /dev/stdin /etc/farmdrone/tls-status
+sudo -n systemctl daemon-reload
+sudo -n systemctl enable --now f450-cert.timer
+sudo -n systemd-run --collect --unit=f450-initial "$dir/first"

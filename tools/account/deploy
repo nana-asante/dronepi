@@ -1,0 +1,51 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}/../.."
+export SSH_ASKPASS="$PWD/tools/account/password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+sshpi=(/usr/bin/ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=dronepi.local -o NumberOfPasswordPrompts=2 -o ConnectTimeout=6 -o ControlMaster=auto -o ControlPersist=90 -o ControlPath="$HOME/.ssh/f450-login-%C" dronepi@10.42.0.1)
+echo "Waiting for FarmDrone Wi-Fi (10.42.0.x)..."
+for i in {1..300}; do
+ if /usr/sbin/ipconfig getifaddr en0 | grep -q '^10\.42\.0\.' && curl -fs --max-time 3 http://10.42.0.1/welcome | grep 'id="secure"' >/dev/null; then
+  dir=$("${sshpi[@]}" 'mktemp -d .f450-login.XXXXXXXX')
+  [[ "$dir" =~ '^\.f450-login\.[a-zA-Z0-9]{8}$' ]] || exit 1
+  COPYFILE_DISABLE=1 tar --no-xattrs -cf - cockpit_auth.py app.py wireless.py telemetry.py camera.py templates/account.html templates/fpv.html static/fpv/deck.css static/fpv/deck.js static/fpv/flight-preview.mjs static/fpv/bench.mjs static/fpv/pilot.mjs static/fpv/conversation.mjs tools/account/apply | "${sshpi[@]}" "cd $dir && tar xmf -"
+  pw=$("$SSH_ASKPASS")
+  out=$(printf '%s\n' "$pw" | "${sshpi[@]}" "cd $dir && bash tools/account/apply")
+  curl -fsS --max-time 6 http://127.0.0.1:18749/ | grep -Eq 'Set up your account|Welcome back' >/dev/null
+  echo 'Mac route verified'
+  if [[ "$out" == *RESTORE_24GHZ* ]]; then
+   printf '%s\n' "$pw" | "${sshpi[@]}" "sudo -S -p '' systemd-run --collect --no-block bash -c 'sleep 1; nmcli connection modify FarmDrone wifi.band bg wifi.channel 0 wifi.powersave 2; nmcli connection down FarmDrone || true; exec nmcli --wait 35 connection up FarmDrone'"
+   unset pw
+   echo 'Restored FarmDrone AP to 2.4 GHz (powersave off). Waiting briefly for reconnect...'
+   sleep 6
+   for j in {1..15}; do
+    sleep 2
+    if /usr/sbin/ipconfig getifaddr en0 | grep -q '^10\.42\.0\.' && curl -fsS --max-time 4 http://127.0.0.1:18749/ | grep -Eq 'Set up your account|Welcome back|Flight deck' >/dev/null; then
+     /usr/bin/open 'http://127.0.0.1:18749/#flight'
+     exit 0
+    fi
+   done
+   echo 'If your Mac hopped to home Wi-Fi during the AP reload, reconnect to FarmDrone.'
+   exit 0
+  elif [[ "$out" == *RELOAD_AP* ]]; then
+   printf '%s\n' "$pw" | "${sshpi[@]}" "sudo -S -p '' systemd-run --collect --no-block bash -c 'sleep 1; nmcli connection down FarmDrone || true; exec nmcli --wait 35 connection up FarmDrone'"
+   unset pw
+   echo 'Reloaded FarmDrone AP without captive popup. Waiting briefly for reconnect...'
+   sleep 6
+   for j in {1..10}; do
+    sleep 2
+    if /usr/sbin/ipconfig getifaddr en0 | grep -q '^10\.42\.0\.' && curl -fsS --max-time 4 http://127.0.0.1:18749/ | grep -Eq 'Set up your account|Welcome back|Flight deck' >/dev/null; then
+     /usr/bin/open 'http://127.0.0.1:18749/#flight'
+     exit 0
+    fi
+   done
+   echo 'If your Mac hopped back to home Wi-Fi during the AP reload, reconnect to FarmDrone to open Chrome.'
+   exit 0
+  fi
+  unset pw
+  /usr/bin/open 'http://127.0.0.1:18749/#flight'
+  exit
+ fi
+ sleep 3
+done
+exit 1

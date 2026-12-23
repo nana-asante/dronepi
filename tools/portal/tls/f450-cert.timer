@@ -1,0 +1,7 @@
+[Unit]
+Description=Retry F450 renewal while at home
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=12h
+[Install]
+WantedBy=timers.target

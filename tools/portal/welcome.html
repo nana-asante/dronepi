@@ -1,0 +1,48 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FarmDrone • Connect</title>
+<style>
+*{box-sizing:border-box}body{background:#101316;color:#fafafa;display:grid;place-items:center;margin:0;min-height:100vh;font:16px/1.5 system-ui}main{max-width:430px;padding:32px}small{font:700 12px monospace;letter-spacing:2px;color:#ff9825}h1{font-size:36px;line-height:1.1;letter-spacing:-1px;margin:18px 0}p{color:#c0c8ce}a{display:block;background:#ff9825;color:#141719;text-decoration:none;padding:15px;text-align:center;border-radius:8px;font-weight:700;margin:24px 0}footer{font-size:14px;color:#a6b1bd}b{color:white}
+</style>
+<style>
+main{width:100%}dl{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:25px 0}dt{color:#99a5b3;font-size:14px}dd{margin:0;text-align:right;font:600 16px monospace}#link{font-weight:bold;color:#ff9825}a.secondary{color:white;background:#283038}footer{line-height:1.6}
+</style>
+<main><small>F450 &nbsp; / &nbsp; FARMDRONE WI-FI</small>
+<section id="join"><h1>Connect to the drone</h1>
+<p>Stay on FarmDrone even if your device says “No internet”. This page runs on the drone.</p>
+<a href="#connected">Connect to F450 &nbsp; →</a></section>
+<section id="panel" hidden><h1>Flight monitor</h1>
+<p id="link">Checking controller…</p>
+<dl><dt>Motor status</dt><dd id="armed">—</dd>
+<dt>Battery</dt><dd id="battery">—</dd>
+<dt>Satellites</dt><dd id="satellites">—</dd>
+<dt>Relative altitude</dt><dd id="altitude">—</dd></dl>
+<a href="/sim#simulation">Open simulator &nbsp; →</a>
+<p>Read-only over Wi-Fi. Camera and motor tests require the secure cockpit on a trusted device.</p>
+<a class="secondary" href="https://10.42.0.1/#flight">Secure cockpit ↗</a></section>
+<footer>Reopen at <b>http://10.42.0.1</b> in your browser.</footer></main>
+<script>
+const byId=id=>document.getElementById(id);
+let timer;
+function render(d){
+ byId('link').textContent=!d?'Pi unreachable':d.connected?'Controller connected':'Pi online · waiting for controller';
+ byId('armed').textContent=d?.armed==null?'—':d.armed?'Armed':'Disarmed';
+ byId('satellites').textContent=d?.satellites??'—';
+ byId('battery').textContent=d?.battery==null?'—':d.battery+'%';
+ byId('altitude').textContent=d?.altitude==null?'—':d.altitude.toFixed(1)+' m';
+}
+async function refresh(){
+ const controller=new AbortController();
+ const limit=setTimeout(()=>controller.abort(),3000);
+ try{const r=await fetch('/portal-status',{cache:'no-store',signal:controller.signal});render(r.ok?await r.json():null)}
+ catch{render(null)}finally{clearTimeout(limit)}
+ if(!byId('panel').hidden){clearTimeout(timer);timer=setTimeout(refresh,1200)}
+}
+function show(){
+ clearTimeout(timer);
+ const active=location.hash==='#connected';
+ byId('join').hidden=active;byId('panel').hidden=!active;
+ if(active)refresh();
+}
+onhashchange=show;show();
+</script></html>

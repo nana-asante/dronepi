@@ -1,0 +1,580 @@
+import { draft, overlay, report } from "./flight-preview.mjs";
+import { observe, observation } from "./vision.mjs";
+import { dialogue } from "./dialogue.js";
+
+const MAX_HEARTBEAT_AGE_SECONDS = 3;
+const WATCH_INITIAL_DELAY_MS = 500;
+const WATCH_INTERVAL_MS = 15000;
+const BENCH_REQUEST_TIMEOUT_MS = 4500;
+const MOTOR_COOLDOWN_MS = 10000;
+const STATUS_STALE_MS = 4000;
+const CAPTURE_TIMEOUT_MS = 10000;
+const REVOKE_URL_DELAY_MS = 30000;
+const PREVIEW_TIMEOUT_MS = 40000;
+const VISION_TIMEOUT_MS = 45000;
+const RENDER_TICK_MS = 500;
+
+export const FLIGHT_MODES = [
+  [0, "Stabilize"],
+  [2, "AltHold"],
+  [5, "Loiter"],
+  [6, "RTL"],
+  [9, "Land"],
+];
+
+export const QUAD_X = [
+  { id: 1, seq: 4, out: 3, dir: "CW", arrow: "↻", pos: "Front-Left" },
+  { id: 2, seq: 1, out: 1, dir: "CCW", arrow: "↺", pos: "Front-Right" },
+  { id: 4, seq: 3, out: 2, dir: "CCW", arrow: "↺", pos: "Rear-Left" },
+  { id: 3, seq: 2, out: 4, dir: "CW", arrow: "↻", pos: "Rear-Right" },
+];
+
+/** Evaluate whether live controller telemetry indicates a fresh disarmed heartbeat. */
+export function connection(status, elapsed = 0) {
+  const age = status.heartbeat_age;
+  const fresh =
+    status.flight_controller === true &&
+    Number.isFinite(age) &&
+    age >= 0 &&
+    age + elapsed <= MAX_HEARTBEAT_AGE_SECONDS;
+
+  if (!fresh) {
+    return {
+      label: status.pi_online === false ? "Pi offline" : "Awaiting heartbeat",
+      ready: false,
+    };
+  }
+
+  if (status.armed !== false) {
+    return {
+      label: status.armed === true ? "ARMED" : "Arm state unknown",
+      ready: false,
+    };
+  }
+
+  return { label: "Disarmed", ready: true };
+}
+
+/** Classify a Flight test input phrase into read-only query, watch, capture, or preview intent. */
+export function benchIntent(text) {
+  const command = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/, "")
+    .replace(/^please /, "");
+
+  if (/^(?:stop|stop now|cancel|clear preview|stop watching|abort|halt)$/.test(command)) {
+    return "stop";
+  }
+  if (/^(?:watch|monitor|keep watching) (?:the )?(?:camera|scene|surroundings)$/.test(command)) {
+    return "watch";
+  }
+  if (/^(how high are (we|you)|how fast are we going|how far (are we|are you) from (home|launch)|where are we|what.s (our|your|the) (altitude|speed|heading|battery|status))$/.test(command)) {
+    return "status";
+  }
+  if (/^(am i drifting|are (we|you) drifting|position hold|drift|loiter status|how far have we drifted)$/.test(command)) {
+    return "status";
+  }
+  if (observation.test(command)) return "vision";
+  if (/^(status|report|flight status|are you armed|are you connected|check link)$/.test(command)) {
+    return "status";
+  }
+  if (/^(read controller|read parameters|read settings|check failsafes)$/.test(command)) {
+    return "read";
+  }
+  if (/^(take a photo|take a picture|capture|snapshot|save frame)$/.test(command)) {
+    return "photo";
+  }
+  if (/^(stop listening|goodbye)$/.test(command)) return "quiet";
+  if (/^(help|what can you do)$/.test(command)) return "help";
+  if (/\b(arm|disarm|motor|motors|run plan|execute|override|read controller|take a photo)\b/.test(command)) {
+    return "locked";
+  }
+
+  return "preview";
+}
+
+/** Build the HTML template for the Flight test footer bar and prop-off motor test drawer. */
+function buildBenchMarkup() {
+  const modeOptions = FLIGHT_MODES.map(
+    ([id, name]) => `<option value="${id}">${name}</option>`,
+  ).join("");
+
+  const motorButtons = QUAD_X.map(
+    (motor) => `<button type="button" class="motorBtn" data-motor="${motor.id}" data-seq="${motor.seq}" data-dir="${motor.dir}" disabled>
+  <span class="motorTop"><i class="num">${motor.id}</i><b>${motor.dir} ${motor.arrow}</b></span>
+  <span class="motorPos">${motor.pos}</span>
+  <small>OUT${motor.out} · Seq ${motor.seq}</small>
+ </button>`,
+  ).join("");
+
+  return `<div class="linkState"><b>Flight test</b><small id="linkLabel"></small></div>
+ <button id="motorLock" aria-expanded="false">Motor test ▴</button>
+ <select id="modeSelect" aria-label="Flight mode" title="Change controller flight mode while disarmed" disabled>
+  <option value="" disabled selected>Mode —</option>
+  ${modeOptions}
+  <option id="otherModeOption" value="" disabled hidden></option>
+ </select>
+ <input aria-label="Bench command" placeholder="Preview a route · Ask for status or watch camera" maxlength="1200">
+ <button id="benchVoice" aria-pressed="false">Hands-free</button><button id="benchSend">Send</button>
+ <button id="photo">Save frame</button>
+ <button id="watch">Watch camera</button>
+ <div id="flightDraft" hidden><button id="clearDraft">Clear</button><b>LOCAL PREVIEW · NOT SENT</b><p></p><small></small></div>
+ <div id="benchInfo" hidden><b>Bench only · 5% for 1 second</b>
+ <p>Remove every propeller. Secure the frame and keep clear. The controller temporarily arms motor outputs and may suspend failsafes. Have a power disconnect ready.</p>
+ <div class="motorX">
+ <svg aria-hidden="true" class="frameX" viewBox="0 0 240 160">
+  <line x1="56" y1="38" x2="184" y2="122"/>
+  <line x1="184" y1="38" x2="56" y2="122"/>
+  <path class="body" d="M120 56 131 66v28h-22V66Z"/>
+  <path class="front" d="M120 44 125 53h-10Z"/>
+  <text x="120" y="110" text-anchor="middle">FRONT ↑</text>
+ </svg>
+ ${motorButtons}
+ </div>
+ <p id="availability"></p><p id="outcome" role="status"></p></div>`;
+}
+
+/** Check whether the cockpit has an authenticated/paired bench channel to the Pi. */
+function isBenchReady(status) {
+  return Boolean((status.bridge || status.direct_pi) && status.bench_ready);
+}
+
+/** Create and wire the Flight test toolbar for disarmed mode changes, motor checks, camera watch, and route preview. */
+export function benchBar(readButton, note, currentPoint) {
+  const bar = document.createElement("footer");
+  bar.id = "bench";
+  bar.hidden = true;
+  bar.innerHTML = buildBenchMarkup();
+  document.body.append(bar);
+
+  const find = (selector) => bar.querySelector(selector);
+  const input = find("input");
+  const lock = find("#motorLock");
+  const modeSelect = find("#modeSelect");
+  const otherModeOption = find("#otherModeOption");
+  const info = find("#benchInfo");
+  const photo = find("#photo");
+  const mic = find("#benchVoice");
+  const card = find("#flightDraft");
+  const watch = find("#watch");
+  const motorButtons = [...bar.querySelectorAll(".motorBtn")];
+  bar.insertBefore(readButton, photo);
+
+  let status = {};
+  let updated = 0;
+  let busy = false;
+  let capturing = false;
+  let session = 0;
+  let context = {};
+  let controller = null;
+  let route = null;
+  let watching = false;
+  let watchTimer = null;
+  let nextTestAt = 0;
+  let motorSending = false;
+  let modeSending = false;
+
+  const linkState = () => connection(status, (performance.now() - updated) / 1000);
+
+  /** Cancel any in-flight route interpretation request and hide the preview card. */
+  function clearDraft() {
+    controller?.abort();
+    controller = null;
+    context = {};
+    route = null;
+    card.hidden = true;
+  }
+
+  /** Stop periodic camera frame descriptions and reset the watch button label. */
+  function stopWatching() {
+    watching = false;
+    clearTimeout(watchTimer);
+    watch.textContent = "Watch camera";
+  }
+
+  /** Poll camera vision periodically while watch mode remains active on the current session. */
+  async function scanCamera() {
+    const generation = session;
+    if (!watching || bar.hidden) return;
+
+    const answer = await respond("what do you see?");
+    if (!watching || generation !== session) return;
+
+    if (!answer || photo.disabled) {
+      stopWatching();
+      return;
+    }
+    watchTimer = setTimeout(scanCamera, WATCH_INTERVAL_MS);
+  }
+
+  /** Return an explanation blocking flight mode changes, or empty string when safe to switch. */
+  function modeBlockReason() {
+    if (modeSending) return "Switching flight mode…";
+    const current = linkState();
+    if (!current.ready) return current.label;
+    if (!isBenchReady(status)) return "Open the updated cockpit on FarmDrone Wi-Fi.";
+    if (busy || motorSending) return "Wait for controller action.";
+    return "";
+  }
+
+  /** Synchronize the Flight mode dropdown selection and availability against latest status. */
+  function syncModeSelect() {
+    modeSelect.disabled = Boolean(modeBlockReason());
+    if (modeSending) return;
+
+    if (status.mode == null || (!linkState().ready && status.flight_controller !== true)) {
+      otherModeOption.hidden = true;
+      modeSelect.value = "";
+      return;
+    }
+
+    const known = FLIGHT_MODES.some(([id]) => id === status.mode);
+    if (known) {
+      otherModeOption.hidden = true;
+    } else {
+      otherModeOption.value = String(status.mode);
+      otherModeOption.textContent = "Mode " + status.mode;
+      otherModeOption.hidden = false;
+    }
+    modeSelect.value = String(status.mode);
+  }
+
+  /** Send a disarmed flight-mode change POST request to the Pi and update status optimistically. */
+  async function submitModeChange() {
+    const mode = Number(modeSelect.value);
+    const label = FLIGHT_MODES.find(([id]) => id === mode)?.[1];
+    if (bar.hidden || modeBlockReason() || !label) {
+      syncModeSelect();
+      return;
+    }
+
+    modeSending = true;
+    modeSelect.disabled = true;
+    note("Switching flight mode to " + label + "…");
+
+    try {
+      const response = await fetch("/api/mode", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Farm-Action": "set-mode",
+        },
+        body: JSON.stringify({ mode }),
+        signal: AbortSignal.timeout(BENCH_REQUEST_TIMEOUT_MS),
+        redirect: "error",
+      });
+      const result = await response.json();
+      if (!response.ok || result.error) throw Error(result.error || "Mode switch failed.");
+      status = { ...status, mode: result.mode };
+      note(result.message);
+    } catch (error) {
+      note(error.message || "Could not switch flight mode.");
+    } finally {
+      modeSending = false;
+      syncModeSelect();
+      modeSelect.blur();
+    }
+  }
+
+  /** Return an explanation blocking bench motor tests, or empty string when ready. */
+  function motorBlockReason() {
+    if (motorSending) return "Waiting for controller acknowledgement…";
+    const current = linkState();
+    if (!current.ready) return current.label;
+    if (!isBenchReady(status)) return "Open the updated cockpit on FarmDrone Wi-Fi.";
+    if (busy || modeSending) return "Wait for controller readback.";
+
+    const cooldownSeconds = Math.ceil((nextTestAt - performance.now()) / 1000);
+    return cooldownSeconds > 0 ? `Cooldown · ${cooldownSeconds} s` : "";
+  }
+
+  /** Confirm props-off safety, spin one motor at 5% for 1s via ArduPilot sequence ID, and show result. */
+  async function runMotorTest(motor) {
+    if (bar.hidden || info.hidden || motorBlockReason()) return;
+
+    const promptText =
+      `All propellers removed, frame secured and area clear? Test Motor ${motor.id} ` +
+      `(${motor.pos} · ${motor.dir}, APM OUT${motor.out}) at 5% for one second now?`;
+    if (!confirm(promptText) || info.hidden || bar.hidden) return;
+
+    motorSending = true;
+    motorButtons.forEach((button) =>
+      button.classList.toggle("active", Number(button.dataset.motor) === motor.id),
+    );
+    find("#outcome").textContent = "";
+    render();
+
+    try {
+      const response = await fetch("/api/motor-test", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bench-Confirm": "props-off",
+        },
+        body: JSON.stringify({ motor: motor.seq }),
+        signal: AbortSignal.timeout(BENCH_REQUEST_TIMEOUT_MS),
+        redirect: "error",
+      });
+      const result = await response.json();
+      find("#outcome").textContent =
+        `Motor ${motor.id} (${motor.pos}) · ${result.error || result.message}`;
+    } catch {
+      find("#outcome").textContent =
+        "Response lost. Disconnect motor power and verify stop.";
+    } finally {
+      motorSending = false;
+      nextTestAt = performance.now() + MOTOR_COOLDOWN_MS;
+      render();
+    }
+  }
+
+  /** Refresh toolbar buttons, mode selector, readiness labels, and map preview validity. */
+  function render() {
+    const block = motorBlockReason();
+    for (const button of motorButtons) button.disabled = Boolean(block);
+    find("#availability").textContent = block;
+    syncModeSelect();
+
+    const current = linkState();
+    find("#linkLabel").textContent = current.label;
+    readButton.disabled = busy || !current.ready;
+    readButton.textContent = busy ? "Reading…" : "Read controller";
+
+    photo.disabled =
+      capturing || status.camera !== true || performance.now() - updated > STATUS_STALE_MS;
+    watch.disabled = !watching && photo.disabled;
+    photo.textContent = capturing ? "Saving…" : "Save frame";
+
+    if (route && (!current.ready || !status.gps)) {
+      route = null;
+      card.querySelector("small").textContent =
+        "GPS or disarmed heartbeat lost. Preview again to re-anchor.";
+    }
+  }
+
+  /** Capture a full-res still frame from the Pi camera and download it locally. */
+  async function captureStill() {
+    render();
+    if (photo.disabled) return "Camera unavailable or busy.";
+
+    capturing = true;
+    render();
+    try {
+      const result = await fetch("/capture", {
+        method: "POST",
+        signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS),
+      });
+      if (!result.ok || !result.headers.get("content-type")?.startsWith("image/jpeg")) {
+        throw Error();
+      }
+      const url = URL.createObjectURL(await result.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `F450-${Date.now()}.jpg`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), REVOKE_URL_DELAY_MS);
+      return "Photo captured.";
+    } catch {
+      return "Camera capture failed.";
+    } finally {
+      capturing = false;
+      render();
+    }
+  }
+
+  /** Draft a local route preview and project it onto the GPS map without sending commands. */
+  async function handlePreview(text, id) {
+    controller?.abort();
+    const task = (controller = new AbortController());
+    const point = currentPoint();
+    const ageSeconds = () => (performance.now() - updated) / 1000;
+    const altitude =
+      status.armed === true && Number.isFinite(point?.alt) ? Math.max(0, point.alt) : 0;
+
+    route = null;
+    card.hidden = false;
+    card.querySelector("p").textContent = "Interpreting…";
+    card.querySelector("small").textContent = "";
+
+    try {
+      const result = await draft(
+        text,
+        { ...context, altitude },
+        AbortSignal.any([task.signal, AbortSignal.timeout(PREVIEW_TIMEOUT_MS)]),
+      );
+      if (task.signal.aborted || session !== id) return;
+
+      context = result;
+      const plot = result.previous ? overlay(result.previous, currentPoint(), status, ageSeconds()) : {};
+      route = plot.path;
+      card.querySelector("p").textContent = result.summary;
+      card.querySelector("small").textContent = plot.reason || "";
+      return `Preview only. ${result.summary} ${plot.reason || ""}`;
+    } catch (error) {
+      if (task.signal.aborted || session !== id) return;
+      const answer = `No command sent. ${error.message}`;
+      card.querySelector("p").textContent = answer;
+      return answer;
+    } finally {
+      if (controller === task) controller = null;
+    }
+  }
+
+  /** Inspect the latest live camera frame with local Mac vision AI. */
+  async function handleVisionQuery() {
+    const camera = document.querySelector("#cam img");
+    if (!camera || camera.hidden || photo.disabled) {
+      return "No current camera frame.";
+    }
+
+    note("Checking the camera on this Mac…");
+    try {
+      return (await observe(camera, AbortSignal.timeout(VISION_TIMEOUT_MS))).description;
+    } catch {
+      return "Could not interpret the camera frame.";
+    }
+  }
+
+  /** Handle text or spoken Flight test commands safely (read/watch/capture/preview only). */
+  async function respond(text) {
+    if (bar.hidden) return;
+
+    const id = session;
+    let answer;
+    render();
+
+    switch (benchIntent(text)) {
+      case "stop":
+        clearDraft();
+        stopWatching();
+        answer = "Local preview and camera monitoring stopped. No aircraft stop command was sent.";
+        break;
+      case "watch":
+        if (photo.disabled) {
+          answer = "Camera unavailable.";
+          break;
+        }
+        if (!watching) {
+          watching = true;
+          watch.textContent = "End watch";
+          watchTimer = setTimeout(scanCamera, WATCH_INITIAL_DELAY_MS);
+        }
+        answer = "Checking camera frames every 15 seconds after each analysis. Say stop watching to finish.";
+        break;
+      case "preview":
+        answer = await handlePreview(text, id);
+        if (answer == null) return;
+        break;
+      case "vision":
+        answer = await handleVisionQuery();
+        break;
+      case "status":
+        answer =
+          report(status, currentPoint(), (performance.now() - updated) / 1000) +
+          " Use the bench button for motor tests.";
+        break;
+      case "read":
+        if (!readButton.disabled) readButton.click();
+        answer = busy ? "Reading controller settings." : "Waiting for a fresh disarmed heartbeat.";
+        break;
+      case "photo":
+        answer = await captureStill();
+        break;
+      case "quiet":
+        voice.close("Hands-free off");
+        return;
+      case "help":
+        answer = "Ask for status, say watch camera, or describe a route for a local preview.";
+        break;
+      default:
+        answer = "No command sent. Use the bench button for motor tests. Try status, read controller or take a photo.";
+    }
+
+    if (!bar.hidden && id === session) note(answer);
+    return answer;
+  }
+
+  const voice = dialogue(mic, respond, note);
+
+  /** Submit non-empty bench command text and clear the input field. */
+  function submitInput() {
+    if (!input.value.trim()) return;
+    const text = input.value;
+    input.value = "";
+    respond(text);
+  }
+
+  /** Silence voice, clear drafts, and collapse the motor test drawer when hiding/blurring. */
+  function silence() {
+    stopWatching();
+    clearDraft();
+    voice.close();
+    info.hidden = true;
+    lock.setAttribute("aria-expanded", "false");
+  }
+
+  find("#clearDraft").onclick = clearDraft;
+  watch.onclick = () => (watching ? stopWatching() : respond("watch camera"));
+  modeSelect.onchange = submitModeChange;
+  for (const button of motorButtons) {
+    const spec = QUAD_X.find((motor) => motor.id === Number(button.dataset.motor));
+    button.onclick = () => runMotorTest(spec);
+  }
+  find("#benchSend").onclick = submitInput;
+  input.oninput = () => {
+    if (controller) clearDraft();
+  };
+  input.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.repeat && !event.isComposing) submitInput();
+  };
+  photo.onclick = () => respond("save frame");
+  mic.onclick = () =>
+    voice.active
+      ? voice.close("Hands-free off")
+      : voice.open(
+          "Flight test. Ask for status, say watch camera, or describe a route for a local preview. Motor tests require the bench button.",
+        );
+  lock.onclick = () => {
+    info.hidden = !info.hidden;
+    lock.setAttribute("aria-expanded", String(!info.hidden));
+  };
+
+  window.addEventListener("blur", silence);
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !bar.hidden) silence();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) silence();
+  });
+  setInterval(() => {
+    if (!bar.hidden) render();
+  }, RENDER_TICK_MS);
+
+  return {
+    warn(message) {
+      if (voice.active) voice.say(message);
+    },
+    get route() {
+      return route;
+    },
+    show(visible) {
+      session++;
+      silence();
+      bar.hidden = !visible;
+      status = {};
+      input.value = "";
+      render();
+    },
+    update(result, reading) {
+      status = result;
+      updated = performance.now();
+      busy = reading;
+      render();
+    },
+    reading(value) {
+      busy = value;
+      render();
+    },
+  };
+}

@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd /etc/f450-tls
+home(){ [[ $(nmcli -g GENERAL.CON-UUID device show wlan0) == "$(cat home)" ]]; }
+home || exit 0
+exec 9>/run/f450-certificate.lock
+flock -n 9 || exit 0
+host=$(cat host)
+status(){
+    printf '%s\n' "$1" > /etc/farmdrone/tls-status.new
+    chmod 644 /etc/farmdrone/tls-status.new
+    mv /etc/farmdrone/tls-status.new /etc/farmdrone/tls-status
+}
+failure(){
+    if openssl x509 -in /etc/farmdrone/server.crt -noout -checkend 0 >/dev/null 2>&1 &&
+       openssl x509 -in /etc/farmdrone/server.crt -noout -checkhost "$host" | grep -q 'does match' &&
+       grep -q '^Ready' /etc/farmdrone/tls-status; then
+        echo "Keeping current certificate after failed $phase" >&2
+    else
+        status "Certificate check failed during $phase. Retry on home Wi-Fi."
+    fi
+}
+trap failure ERR
+phase='clock synchronization'
+if [[ $(timedatectl show -p NTPSynchronized --value) != yes ]]; then
+    timedatectl set-ntp true || echo "Waiting for the existing time service"
+    for i in {1..45}; do
+        [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] && break
+        sleep 2
+    done
+fi
+phase='internet connection or clock synchronization'
+for i in {1..24}; do
+    home || exit 0
+    if curl -fsS --max-time 5 https://acme-v02.api.letsencrypt.org/directory >/dev/null; then break; fi
+    sleep 5
+done
+curl -fsS --max-time 10 https://acme-v02.api.letsencrypt.org/directory >/dev/null
+phase='Certbot installation'
+if ! command -v certbot >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o Acquire::Retries=2 -o Acquire::Languages=none update
+    apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends certbot
+fi
+home || exit 0
+phase='DNS verification and issuance'
+# Separate configuration prevents the distribution timer from running these hooks on other networks.
+mkdir -p acme work logs
+opts=(--config-dir "$PWD/acme" --work-dir "$PWD/work" --logs-dir "$PWD/logs" --non-interactive --cert-name "$host")
+live="$PWD/acme/live/$host"
+if [[ ! -s "$live/fullchain.pem" ]]; then
+    certbot certonly "${opts[@]}" --agree-tos --register-unsafely-without-email --manual --preferred-challenges dns --manual-auth-hook "$PWD/dns-hook set" --manual-cleanup-hook "$PWD/dns-hook clean" -d "$host"
+else
+    certbot renew "${opts[@]}" --no-random-sleep-on-renew
+fi
+phase='certificate validation'
+openssl x509 -in "$live/cert.pem" -checkend 0 -noout
+openssl verify -purpose sslserver -verify_hostname "$host" -untrusted "$live/chain.pem" "$live/cert.pem"
+cmp <(openssl x509 -in "$live/cert.pem" -pubkey -noout) <(openssl pkey -in "$live/privkey.pem" -pubout)
+phase='activation'
+install -m640 -g dronepi "$live/fullchain.pem" /etc/farmdrone/server.crt.new
+install -m640 -g dronepi "$live/privkey.pem" /etc/farmdrone/server.key.new
+mv /etc/farmdrone/server.key.new /etc/farmdrone/server.key
+mv /etc/farmdrone/server.crt.new /etc/farmdrone/server.crt
+status "Ready · $(openssl x509 -in "$live/cert.pem" -noout -enddate | cut -d= -f2)"

@@ -1,0 +1,270 @@
+#record {
+  color: #ff695d;
+  white-space: nowrap;
+}
+#record.hot {
+  background: #b92b23;
+  color: white;
+}
+article#review {
+  display: grid;
+  margin: 0;
+  padding: 9px;
+  background: var(--bg);
+  border: 0;
+  height: calc(100dvh - 58px);
+  min-height: 642px;
+  grid-template-columns: minmax(205px, 18fr) 32fr 30fr minmax(228px, 20fr);
+  grid-template-rows: 42% 1fr 64px;
+  gap: 9px;
+}
+#review h2 {
+  padding: 0 12px;
+  font-size: 16px;
+  justify-content: start;
+  gap: 8px;
+}
+#review h2 button:first-of-type {
+  margin-left: auto;
+}
+#review section {
+  min-height: 0;
+  height: auto;
+}
+#library {
+  grid-area: 1/1/3/2;
+}
+#events {
+  grid-area: 1/4/3/5;
+}
+#analysis {
+  grid-area: 2/2/3/4;
+}
+#transport {
+  grid-area: 3/1/4/5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  padding: 8px 5px;
+}
+#review input {
+  height: 34px;
+  flex: none;
+  margin: 10px;
+  cursor: text;
+}
+#review #seek {
+  flex: 1;
+  cursor: pointer;
+  accent-color: #ff9324;
+  margin: 0;
+}
+#transport button {
+  font-size: 16px;
+  padding: 8px 11px;
+  white-space: nowrap;
+}
+#review #play {
+  background: #ff9525;
+  color: #141414;
+  width: 57px;
+}
+#review button:disabled {
+  opacity: 0.42;
+  cursor: default;
+  outline: none;
+}
+#review .scroll {
+  overflow: auto;
+  flex: 1;
+  padding: 6px;
+  min-height: 0;
+}
+#review .scroll button {
+  width: 100%;
+  text-align: left;
+}
+#review .day {
+  font-weight: 600;
+  border-block: 1px solid var(--line);
+  padding: 9px 5px;
+  margin-bottom: 7px;
+  background: var(--bg);
+}
+#review .file {
+  background: transparent;
+  margin-bottom: 6px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+#review .file span {
+  float: right;
+  font: 12px monospace;
+  padding-top: 5px;
+}
+#review .file small {
+  display: block;
+}
+#review .scroll button.selected {
+  background: #ff931c1c;
+  border: 1px solid var(--accent);
+  box-shadow: inset 2px 0 var(--accent);
+}
+#timeline button {
+  display: flex;
+  gap: 10px;
+  background: transparent;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  border: 1px solid transparent;
+  border-bottom-color: var(--line);
+  border-radius: 3px;
+  padding: 6px;
+  overflow-wrap: anywhere;
+}
+#timeline span {
+  color: var(--mut);
+}
+#review .end {
+  display: flex;
+  gap: 6px;
+  margin: 9px;
+}
+#review .end button:first-child {
+  flex: 1;
+}
+#review #graphs {
+  cursor: crosshair;
+  touch-action: none;
+}
+#review #graphs,
+#review .view {
+  min-height: 0;
+  flex: 1;
+  position: relative;
+}
+#review #still {
+  object-fit: contain;
+}
+#review #empty {
+  margin: auto;
+  text-align: center;
+  line-height: 1.8;
+  color: #c4cdd6;
+  padding: 15px;
+}
+#review #footage {
+  display: flex;
+}
+#review #title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 42%;
+  margin: 0;
+}
+#stamp,
+#bounds {
+  font: 13px monospace;
+  white-space: nowrap;
+}
+#bounds {
+  font-size: 11px;
+  color: var(--accent);
+}
+#review .help {
+  padding: 12px;
+  color: var(--mut);
+  line-height: 1.6;
+}
+#review .help a {
+  color: var(--accent);
+}
+#review #alert {
+  color: var(--accent);
+  padding-inline: 8px;
+}
+#review :fullscreen {
+  background: var(--card);
+}
+@media (max-width: 1150px) {
+  article#review {
+    grid-template-columns: 190px 1fr 1fr 200px;
+  }
+  #review h2 {
+    font-size: 14px;
+  }
+  #review h3 {
+    font-size: 11px;
+  }
+  #review h3 small,
+  #bounds {
+    display: none;
+  }
+  #transport {
+    gap: 4px;
+  }
+  #transport button {
+    font-size: 13px;
+    padding: 7px;
+  }
+  #review #seek {
+    min-width: 85px;
+  }
+}
+@media (max-width: 940px) {
+  article#review {
+    display: grid;
+    height: auto;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 275px 290px 350px auto;
+    overflow: visible;
+  }
+  #library {
+    grid-area: 1/1;
+  }
+  #events {
+    grid-area: 1/2;
+  }
+  #analysis {
+    grid-area: 3/1/4/3;
+  }
+  #transport {
+    grid-area: 4/1/5/3;
+    flex-wrap: wrap;
+    position: sticky;
+    bottom: 0;
+    background: var(--card);
+    z-index: 3;
+  }
+  #transport #seek {
+    flex-basis: 100%;
+  }
+}
+@media (max-width: 580px) {
+  article#review {
+    display: flex;
+    flex-direction: column;
+  }
+  #review section {
+    height: 250px;
+  }
+  #review #analysis {
+    height: 360px;
+  }
+  #review #title {
+    display: none;
+  }
+  #record {
+    font-size: 11px;
+    padding: 4px;
+  }
+  #review #transport {
+    order: 8;
+  }
+  #review #events {
+    order: 7;
+  }
+}

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>F450 · ArduCopter input test</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+body{display:block;overflow:auto;padding:4vh 16px}
+article{max-width:560px;margin:auto}
+h1{font-size:24px;margin:8px 0}
+section{padding:20px;margin:18px 0;border:1px solid var(--edge);border-radius:10px;background:var(--paper)}
+output{font-size:16px;color:var(--accent);font-weight:600}
+</style>
+<article>
+<small>F450 · SIMULATION ONLY</small><h1>ArduCopter input test</h1>
+<p>This Mac runs a separate virtual aircraft. It stays disarmed. Hold a key, a button or a gamepad stick to check what the simulator receives.</p>
+<section><output id="state">Waiting for inputs</output><div id="values"></div></section>
+<section class="practice"><div class="row"><h3>Manual inputs</h3><button class="text" id="edit">Edit keys</button></div><div class="keys"></div>
+<button id="linkTest" class="primary full">Connect to simulator</button></section>
+<p>Only one tab can send inputs. Switching tabs or disconnecting the gamepad releases control. Keyboard settings are local to this test.</p>
+</article>
+<dialog><form id="editor"><div id="modal"></div></form></dialog>
+<script src="/static/ui.js"></script><script src="/static/simulation.js"></script><script src="/static/flight.js"></script>
+<script>
+const page="Fly", mode="";
+let socket;
+sim.phase="manual";
+$(".keys").innerHTML=Object.entries(movements).map(([key,label])=>btn("move:"+key,"<strong>"+esc(controlLabel(key))+"</strong>"+label,null,"outline")).join("");
+bindSimButtons();
+function stop(){
+  clearInput();sim.active=false;
+  socket?.close();socket=null;
+  $("#state").textContent="Disconnected";
+  $("#linkTest").textContent="Connect to simulator";
+  $("#values").replaceChildren();
+}
+$("#edit").onclick=()=>{stop();editKeys()};
+dialog.onclick=e=>{if(e.target.closest('[data-do="close"]'))dialog.close()};
+$("#linkTest").onclick=()=>{
+  if(socket)return stop();
+  const ws=socket=new WebSocket("ws://127.0.0.1:18744/input");
+  ws.onopen=()=>{if(ws===socket){sim.active=true;$("#linkTest").textContent="Disconnect"}};
+  ws.onmessage=e=>{
+    if(ws!==socket)return;
+    const data=JSON.parse(e.data);
+    $("#state").textContent=data.online?"SITL connected · disarmed":"Waiting for SITL heartbeat";
+    $("#values").innerHTML=data.online&&data.rc?["Roll","Pitch","Throttle","Yaw"].map((name,i)=>line(name,data.rc[i]+" µs")).join(""):"";
+  };
+  ws.onclose=e=>{if(ws===socket){stop();$("#state").textContent=e.code===1008?"Another tab has control":"Connection lost. Reconnect to resume."}};
+};
+for (const event of ["pagehide","blur","gamepaddisconnected"])window.addEventListener(event,stop);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stop()});
+setInterval(()=>{
+  if(!sim.active||socket?.readyState!==1)return;
+  if(!document.hasFocus()||socket.bufferedAmount>4096)return stop();
+  const a=inputAxes(performance.now());
+  socket.send(JSON.stringify({at:Date.now(),axes:[a.right,a.forward,a.climb,a.yaw]}));
+},50);
+</script>
+</html>

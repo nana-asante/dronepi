@@ -1,0 +1,42 @@
+#!/bin/zsh
+# Install the FarmDrone macOS LaunchAgent and TLS-pinned loopback relay.
+set -eu
+cd "${0:A:h}"
+
+if [[ -f ../../.env ]]; then
+  set -a
+  source ../../.env
+  set +a
+fi
+
+host="${F450_HOST:?Set F450_HOST to your *.duckdns.org hostname (for example in .env)}"
+[[ "$host" =~ '^[a-z0-9-]{1,63}\.duckdns\.org$' ]] || { echo 'Invalid F450_HOST DuckDNS hostname.' >&2; exit 1; }
+
+dir="$HOME/Library/Application Support/F450"
+label=local.f450.browser
+plist="$HOME/Library/LaunchAgents/$label.plist"
+mkdir -p "$dir" "$HOME/Library/LaunchAgents"
+install -m 700 cockpit.py "$dir/cockpit.py"
+install -m 700 handoff.py "$dir/handoff.py"
+install -m 644 ../../sim_language.py "$dir/sim_language.py"
+printf '%s\n' "$host" > "$dir/host"
+chmod 600 "$dir/host"
+
+/usr/bin/python3 - "$plist" "$dir" "$label" "$host" <<'PY'
+import plistlib, sys
+path, folder, label, host = sys.argv[1:]
+with open(path, 'wb') as f:
+    plistlib.dump(dict(
+        Label=label,
+        ProgramArguments=['/usr/bin/python3', '-I', folder + '/handoff.py'],
+        EnvironmentVariables={'F450_HOST': host},
+        RunAtLoad=True,
+        KeepAlive=True,
+        ThrottleInterval=30,
+        ProcessType='Background',
+    ), f)
+PY
+
+plutil -lint "$plist"
+launchctl bootout gui/$UID/$label 2>/dev/null || true
+launchctl bootstrap gui/$UID "$plist"

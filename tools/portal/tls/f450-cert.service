@@ -1,0 +1,7 @@
+[Unit]
+Description=Check F450 certificate on saved home Wi-Fi
+After=NetworkManager.service
+[Service]
+Type=oneshot
+ExecStart=/etc/f450-tls/check
+TimeoutStartSec=25min

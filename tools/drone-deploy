@@ -11,87 +11,115 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+HOST_PATTERN = re.compile(r"[\w][\w.@-]*")
+GIT_STATE_MARKERS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge")
 
 
 def run(*args, capture=False, **kwargs):
-    result = sp.run(args, cwd=ROOT, check=True, stdout=sp.PIPE if capture else kwargs.pop("stdout", None), **kwargs)
+    """Run a command inside the repository root and optionally return trimmed stdout."""
+    result = sp.run(
+        args,
+        cwd=ROOT,
+        check=True,
+        stdout=sp.PIPE if capture else kwargs.pop("stdout", None),
+        **kwargs,
+    )
     return result.stdout.decode().strip() if capture else None
 
 
 def git(*args):
+    """Run a Git CLI subcommand inside ROOT and return trimmed stdout."""
     return run("git", *args, capture=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("message", nargs="?", default="Update DronePi dashboard")
-    parser.add_argument("--local", action="store_true", help="Deploy committed HEAD without publishing")
-    parser.add_argument("--check", action="store_true", help="Show settings and changes without deploying")
-    parser.add_argument("--stop", action="store_true", help="Stop this dashboard and close its SSH tunnel")
-    args = parser.parse_args()
+def _load_deploy_config():
+    """Read and validate DRONE_* environment variables for target SSH and telemetry link."""
     host = os.getenv("DRONE_HOST", "dronepi@dronepi.local")
     device = os.getenv("DRONE_PORT", "/dev/ttyACM0")
     baud = int(os.getenv("DRONE_BAUD", "115200"))
     port = int(os.getenv("DRONE_LOCAL_PORT", "18080"))
     request = os.getenv("DRONE_REQUEST_STREAMS", "1")
-    if (not re.fullmatch(r"[\w][\w.@-]*", host) or not 1 <= port <= 65535
-            or baud <= 0 or request not in ("0", "1") or not device.startswith("/dev/")):
+
+    valid = (
+        bool(HOST_PATTERN.fullmatch(host))
+        and 1 <= port <= 65535
+        and baud > 0
+        and request in ("0", "1")
+        and device.startswith("/dev/")
+    )
+    if not valid:
         sys.exit("Check your DRONE_* settings.")
-    url = f"http://127.0.0.1:{port}"
-    print(f"{ROOT} → {host}   {device} at {baud}   {url}", flush=True)
-    if args.check:
-        print(git("status", "--short", "--branch"))
-        return
-    key = hashlib.sha256(f"{host}:{port}".encode()).hexdigest()[:12]
-    folder = Path.home()/".ssh"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    ssh = ["ssh", "-S", str(folder/f"dronepi-{key}")]
-    def control(action):
-        return sp.run([*ssh, "-O", action, host], stderr=sp.DEVNULL).returncode == 0
-    if args.stop:
-        run(*ssh, host, "systemctl --user stop dronepi-dashboard.service || true")
-        control("exit")
-        return
+
+    return host, device, baud, port, request
+
+
+def _prepare_git_revision(args):
+    """Verify clean Git state (or interactively commit & fast-forward main) before archiving HEAD."""
     if git("ls-files", "--others", "--exclude-standard"):
         run("git", "status", "--short")
         sys.exit("Review new files. Use git add <file> for each intended file or update .gitignore.")
+
     if args.local:
         if git("status", "--porcelain"):
             sys.exit("Commit changes before using --local.")
-    else:
-        if git("branch", "--show-current") != "main":
-            sys.exit("Publish from main only. Use --local for a committed feature branch.")
-        for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"):
-            if (ROOT / git("rev-parse", "--git-path", marker)).exists():
-                sys.exit("Finish or abort the current Git operation before deploying.")
-        run("git", "fetch", "origin", "main")
-        incoming = git("rev-parse", "FETCH_HEAD")
-        if git("status", "--porcelain"):
-            run("git", "status", "--short")
-            run("git", "diff", "--stat", "HEAD")
-            if input("Commit all tracked edits and staged files for publication? [y/N] ").lower() != "y":
-                sys.exit("Cancelled.")
-            run("git", "commit", "-am", args.message)
-        if git("status", "--porcelain"):
-            sys.exit("Working files changed during commit. Review them before deploying.")
-        if git("merge-base", "HEAD", incoming) != incoming:
-            print("Integrating changes from origin/main...", flush=True)
-            try:
-                run("git", "merge", "--ff", "--no-edit", "--no-autostash",
-                    "--no-overwrite-ignore", incoming)
-            except sp.CalledProcessError:
-                if (ROOT / git("rev-parse", "--git-path", "MERGE_HEAD")).exists():
-                    sys.exit(f"Merge paused in {ROOT}. Resolve conflicts, git add the resolved "
-                             "files and run git commit, or run git merge --abort. "
-                             "Nothing deployed or pushed.")
-                raise
-    rev = git("rev-parse", "HEAD")
-    remote = git("show", f"{rev}:tools/install-pi.sh")
-    command = shlex.join(["bash", "-c", remote, "dronepi", rev, device, str(baud), request])
+        return None
+
+    if git("branch", "--show-current") != "main":
+        sys.exit("Publish from main only. Use --local for a committed feature branch.")
+
+    for marker in GIT_STATE_MARKERS:
+        if (ROOT / git("rev-parse", "--git-path", marker)).exists():
+            sys.exit("Finish or abort the current Git operation before deploying.")
+
+    run("git", "fetch", "origin", "main")
+    incoming = git("rev-parse", "FETCH_HEAD")
+
+    if git("status", "--porcelain"):
+        run("git", "status", "--short")
+        run("git", "diff", "--stat", "HEAD")
+        if input("Commit all tracked edits and staged files for publication? [y/N] ").lower() != "y":
+            sys.exit("Cancelled.")
+        run("git", "commit", "-am", args.message)
+
+    if git("status", "--porcelain"):
+        sys.exit("Working files changed during commit. Review them before deploying.")
+
+    if git("merge-base", "HEAD", incoming) != incoming:
+        _merge_origin_main(incoming)
+
+    return incoming
+
+
+def _merge_origin_main(incoming):
+    """Merge incoming upstream commits cleanly or abort with clear conflict guidance."""
+    print("Integrating changes from origin/main...", flush=True)
+    try:
+        run("git", "merge", "--ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore", incoming)
+    except sp.CalledProcessError:
+        if (ROOT / git("rev-parse", "--git-path", "MERGE_HEAD")).exists():
+            sys.exit(
+                f"Merge paused in {ROOT}. Resolve conflicts, git add the resolved "
+                "files and run git commit, or run git merge --abort. "
+                "Nothing deployed or pushed."
+            )
+        raise
+
+
+def _stream_archive_to_pi(ssh, host, rev, command, port):
+    """Open the persistent SSH tunnel if needed and pipe the archived Git commit to install-pi.sh."""
+    def control(action):
+        """Query or control the multiplexed SSH control socket."""
+        return sp.run([*ssh, "-O", action, host], stderr=sp.DEVNULL).returncode == 0
+
     started = not control("check")
     if started:
-        run(*ssh, "-M", "-fNT", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
-            "-L", f"127.0.0.1:{port}:127.0.0.1:8080", host)
+        run(
+            *ssh, "-M", "-fNT", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-L", f"127.0.0.1:{port}:127.0.0.1:8080",
+            host,
+        )
+
     try:
         with tempfile.TemporaryFile() as archive:
             run("git", "archive", "--format=tar.gz", rev, stdout=archive)
@@ -101,7 +129,43 @@ def main():
         if started:
             control("exit")
         raise
+
+
+def main():
+    """Parse CLI flags, verify git/env prerequisites, deploy HEAD to the Pi, and push main."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("message", nargs="?", default="Update DronePi dashboard")
+    parser.add_argument("--local", action="store_true", help="Deploy committed HEAD without publishing")
+    parser.add_argument("--check", action="store_true", help="Show settings and changes without deploying")
+    parser.add_argument("--stop", action="store_true", help="Stop this dashboard and close its SSH tunnel")
+    args = parser.parse_args()
+
+    host, device, baud, port, request = _load_deploy_config()
+    url = f"http://127.0.0.1:{port}"
+    print(f"{ROOT} → {host}   {device} at {baud}   {url}", flush=True)
+
+    if args.check:
+        print(git("status", "--short", "--branch"))
+        return
+
+    key = hashlib.sha256(f"{host}:{port}".encode()).hexdigest()[:12]
+    folder = Path.home() / ".ssh"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    ssh = ["ssh", "-S", str(folder / f"dronepi-{key}")]
+
+    if args.stop:
+        run(*ssh, host, "systemctl --user stop dronepi-dashboard.service || true")
+        sp.run([*ssh, "-O", "exit", host], stderr=sp.DEVNULL)
+        return
+
+    incoming = _prepare_git_revision(args)
+    rev = git("rev-parse", "HEAD")
+    remote_script = git("show", f"{rev}:tools/install-pi.sh")
+    command = shlex.join(["bash", "-c", remote_script, "dronepi", rev, device, str(baud), request])
+
+    _stream_archive_to_pi(ssh, host, rev, command, port)
     print(f"Pi verified at {rev[:8]}. Open {url}", flush=True)
+
     if not args.local:
         if rev != incoming:
             run("git", "push", "origin", f"{rev}:refs/heads/main")

@@ -1,0 +1,54 @@
+#!/bin/zsh
+set -euo pipefail
+umask 077
+cd "${0:A:h}"
+report="$HOME/Library/Logs/F450-Setup.log"
+mkdir -p "$HOME/Library/Logs"
+exec 2>"$report"
+echo "F450 setup $(date)" >&2
+export SSH_ASKPASS="$PWD/password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+remote=(/usr/bin/ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=dronepi.local -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ControlMaster=auto -o ControlPersist=120 -o ControlPath="$HOME/.ssh/f450-portal-%C" dronepi@10.42.0.1)
+if [[ "${1:-}" == renew ]]; then
+  echo "Requesting the saved home Wi-Fi check" >&2
+  "$SSH_ASKPASS" | "${remote[@]}" "test -x /usr/bin/systemd-run && sudo -S -p '' systemd-run --collect --unit=f450-initial /etc/f450-tls/first" >&2
+  exit
+fi
+host=$(/usr/bin/osascript -e 'text returned of (display dialog "Enter your dedicated DuckDNS hostname, including .duckdns.org" default answer "" with title "F450 • Secure address")' | tr '[:upper:]' '[:lower:]')
+[[ "$host" =~ '^[a-z0-9-]{1,63}\.duckdns\.org$' ]] || { echo 'Enter your complete DuckDNS hostname.' >&2; exit 1; }
+token=$(/usr/bin/osascript -e 'text returned of (display dialog "Paste your DuckDNS account token. The Pi will store it for DNS verification. Use a dedicated account." default answer "" with hidden answer with title "F450 • Private token")')
+[[ "$token" =~ '^[a-zA-Z0-9-]{20,128}$' ]] || { echo 'Unexpected token format.' >&2; exit 1; }
+/usr/bin/osascript -e 'display dialog "Now join FarmDrone Wi-Fi. Stay connected without internet. Keep propellers removed and motor power disconnected throughout setup." buttons {"Cancel","Connected"} default button "Connected" cancel button "Cancel"' >/dev/null
+echo "Connecting to the trusted Pi on FarmDrone" >&2
+stage=$("${remote[@]}" 'set -e; systemctl is-active -q farmdashboard || { echo "farmdashboard service inactive" >&2; exit 1; }; cd ~/.local/share/dronepi/wireless/bundle; mktemp -d portal.XXXXXXXX')
+[[ "$stage" =~ '^portal\.[a-zA-Z0-9]{8}$' ]] || { echo "Unexpected staging directory" >&2; exit 1; }
+dir=".local/share/dronepi/wireless/bundle/$stage"
+echo "Checking previous uploads and disk space" >&2
+"${remote[@]}" "cd $dir && cat > reuse.py" < reuse.py
+cache=$("${remote[@]}" "cd $dir && python3 reuse.py" < assets.json)
+case "$cache" in
+  cached) echo "Reusing verified cockpit files" >&2 ;;
+  transfer) echo "Uploading cockpit assets" >&2
+    "${remote[@]}" "cd $dir && tar xzmf -" < assets.tar.gz ;;
+  *) echo "Cache check failed" >&2; exit 1 ;;
+esac
+"${remote[@]}" "cd $dir && tar xzmf -" < core.tar.gz
+echo "Checking saved Wi-Fi profiles" >&2
+profiles=$("${remote[@]}" "cd $dir && python3 tls/configure.py '$host' && bash tls/profiles")
+[[ -n "$profiles" ]] || { echo "No saved home Wi-Fi profile found on the Pi." >&2; exit 1; }
+profile=$(/usr/bin/osascript - "$profiles" <<'APP'
+on run args
+ set selected to choose from list (paragraphs of (item 1 of args)) with prompt "Choose your saved home Wi-Fi for issuance and future certificate renewals." with title "F450 • Home network"
+ if selected is false then error number -128
+ return item 1 of selected
+end run
+APP
+)
+uuid=${profile%% *}
+[[ "$uuid" =~ '^[0-9A-Fa-f-]{36}$' ]] || exit 1
+password=$("$SSH_ASKPASS")
+echo "Installing the cockpit" >&2
+printf '%s\n' "$password" | "${remote[@]}" "bash $dir/install" >&2
+echo "Scheduling first certificate and automatic renewal" >&2
+printf '%s\n' "$password" "$host" "$uuid" "$token" | "${remote[@]}" "bash $dir/tls/enable" >&2
+unset token password
+echo "Provisioning requested. Wait for FarmDrone to reappear." >&2

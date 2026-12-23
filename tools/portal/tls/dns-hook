@@ -1,0 +1,34 @@
+#!/usr/bin/python3
+"""Certbot DNS-01 hooks. Keep the DuckDNS token out of argv and logs."""
+import os
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+base = Path('/etc/f450-tls')
+host = (base/'host').read_text().strip()
+if os.environ.get('CERTBOT_IDENTIFIER', os.environ.get('CERTBOT_DOMAIN')) != host:
+    sys.exit("Unexpected DNS challenge name")
+params = dict(domains=host.split('.')[0], token=(base/'token').read_text().strip(),
+              txt=os.environ['CERTBOT_VALIDATION'])
+clean = sys.argv[1] == 'clean'
+if clean:
+    params['clear'] = 'true'
+client = build_opener(NoRedirect(), ProxyHandler({}))
+try:
+    with client.open('https://www.duckdns.org/update?' + urlencode(params), timeout=25) as reply:
+        ok = reply.read(100).strip() == b'OK'
+except Exception:
+    sys.exit('DuckDNS unreachable')
+if not ok:
+    sys.exit('DuckDNS rejected update')
+if not clean:
+    time.sleep(120)

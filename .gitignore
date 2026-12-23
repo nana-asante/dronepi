@@ -15,5 +15,8 @@ venv/
 !.env.example
 *.pem
 *.key
+tools/handoff/host
 .vscode/
 .DS_Store
+
+/static/fpv/tennessee-aerial/

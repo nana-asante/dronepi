@@ -1,0 +1,358 @@
+"use strict";
+
+const SITL_WS_URL = "ws://127.0.0.1:18745/flight";
+const CONTROL_SEND_INTERVAL_MS = 50;
+const MAX_WS_BUFFERED_BYTES = 2048;
+const MAX_TRAIL_POINTS = 3500;
+const LOITER_CUSTOM_MODE = 5;
+const MIN_GPS_FIX = 3;
+const FRAME_STEP_MS = 30;
+const POSITION_SMOOTHING = 0.5;
+const MAX_ELEVATION_PX = 38;
+
+const page = "Fly";
+const mode = "";
+const aerial = new Image();
+
+let mapView;
+let home;
+let info;
+let ws;
+let action = "";
+let zoomLevel = 1;
+let following = false;
+let path = [];
+let lastFrame = 0;
+let previousPhase;
+let position = [0, 0, 0];
+let launch;
+
+const STATUS_LABELS = {
+  Starting: "Calibrating",
+  Ready: "On ground",
+  Preflight: "Preflight checks",
+  Climbing: "Taking off",
+  Demo: "Demo circuit",
+  Manual: "Manual flight",
+  Landing: "Landing",
+};
+
+const PHASE_HINTS = {
+  Ready: "Fly a short circuit with automatic landing, or take off and steer with the keys below.",
+  Preflight: "Waiting for the simulated flight controller.",
+  Climbing: "Climbing to a hover over the launch point.",
+  Demo: "Flying four legs, then landing. Press any movement key to take control.",
+  Manual: "Hold a key to move. Release to brake and hover.",
+  Landing: "Descending to the ground. Waiting for disarm.",
+};
+
+/** Apply incoming SITL telemetry packet to HUD readouts, buttons, and smoothed flight path. */
+function update(snapshot) {
+  if (snapshot.xyz) {
+    if (!launch || (snapshot.phase === "Preflight" && previousPhase !== "Preflight")) {
+      launch = snapshot.xyz.slice(0, 2);
+    }
+    snapshot.xyz = [
+      snapshot.xyz[0] - launch[0],
+      snapshot.xyz[1] - launch[1],
+      snapshot.xyz[2],
+    ];
+  }
+
+  info = snapshot;
+  const phase = snapshot.phase;
+  if (phase === "Preflight" && previousPhase !== phase) path = [];
+  previousPhase = phase;
+
+  sim.active = phase === "Demo" || phase === "Manual";
+  sim.phase = sim.active ? "manual" : "setup";
+  $("#phase").textContent = snapshot.online
+    ? STATUS_LABELS[phase] || phase
+    : "Waiting for SITL";
+  $("#help").textContent =
+    PHASE_HINTS[phase] ||
+    "Waiting for the virtual GPS and position estimate. A cold start can take a minute.";
+  $("#note").textContent =
+    `${snapshot.gps >= MIN_GPS_FIX ? "Virtual GPS fixed" : "Waiting for GPS"} · ${snapshot.note || "Starting"}`;
+
+  for (const el of [$("#demo"), $("#takeoff")]) {
+    el.hidden = snapshot.armed;
+    el.disabled = !snapshot.online || phase !== "Ready" || snapshot.mode !== LOITER_CUSTOM_MODE;
+  }
+
+  $("#edit").disabled = snapshot.armed;
+  $("#land").hidden = !snapshot.armed;
+  $("#land").disabled = phase === "Landing";
+  $("#hold").hidden = !sim.active;
+  $("#hold").textContent = phase === "Demo" ? "Take control" : "Hold position";
+
+  for (const button of $$(".keys button")) {
+    button.disabled = !sim.active;
+    const id = button.dataset.do.split(":")[1];
+    button.classList.toggle(
+      "pressed",
+      [...keyboard.values(), ...pointers.values()].includes(id),
+    );
+  }
+
+  if (!snapshot.xyz) return;
+
+  const [x, y, z] = snapshot.xyz;
+  const end = path.at(-1);
+  if (snapshot.armed && (!end || Math.hypot(x - end[0], y - end[1]) > 0.08)) {
+    path.push([x, y]);
+  }
+  if (path.length > MAX_TRAIL_POINTS) path.shift();
+
+  $("#height").textContent = `${(snapshot.armed ? z : 0).toFixed(2)} m`;
+  $("#speed").textContent = `${snapshot.speed.toFixed(1)} m/s`;
+  $("#yaw").textContent = `${Math.round(snapshot.yaw) % 360}°`;
+  $("#distance").textContent = `${Math.hypot(x, y).toFixed(1)} m`;
+}
+
+/** Open or replace the WebSocket link to the local ArduCopter SITL relay. */
+function connect() {
+  if (ws) ws.close();
+  const link = (ws = new WebSocket(SITL_WS_URL));
+  $("#reconnect").hidden = true;
+  let error = "";
+
+  link.onmessage = (event) => {
+    if (ws !== link) return;
+    const data = JSON.parse(event.data);
+    if (data.error) error = data.error;
+    else update(data);
+  };
+
+  link.onclose = () => {
+    if (ws !== link) return;
+    clearInput();
+    action = "";
+    sim.active = false;
+    $("#phase").textContent = error || "Simulator offline";
+    $("#help").textContent = "Reconnect to see current simulator status.";
+    for (const el of $$("button", $("#side"))) el.disabled = true;
+    $("#reconnect").hidden = false;
+    $("#reconnect").disabled = false;
+    info = null;
+  };
+}
+
+/** Draw the 2D copter airframe icon and rotating rotors over the aerial base image. */
+function drawVirtualDrone(ctx, sx, sy, x, y, z, timeMs) {
+  ctx.save();
+  ctx.translate(sx(x), sy(y));
+
+  const elevation = Math.min(MAX_ELEVATION_PX, z * 7);
+  ctx.fillStyle = "#101b1690";
+  ctx.beginPath();
+  ctx.ellipse(4, 3, 16, 10, 0, 0, 7);
+  ctx.fill();
+
+  ctx.translate(0, -elevation);
+  ctx.rotate(((info?.yaw || 0) * Math.PI) / 180);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = "#172721";
+  ctx.beginPath();
+  ctx.moveTo(-14, -14);
+  ctx.lineTo(14, 14);
+  ctx.moveTo(-14, 14);
+  ctx.lineTo(14, -14);
+  ctx.stroke();
+
+  for (const ix of [-1, 1]) {
+    for (const iy of [-1, 1]) {
+      ctx.save();
+      ctx.translate(ix * 14, iy * 14);
+      ctx.rotate(info?.armed ? timeMs * 0.046 * ix * iy : 0.6 * ix * iy);
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, 7);
+      ctx.fillStyle = info?.armed ? "#ffffff77" : "#20282366";
+      ctx.fill();
+      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = "#ffffffe0";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(-9, 0);
+      ctx.lineTo(9, 0);
+      ctx.strokeStyle = "#172721";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  ctx.fillStyle = "#e4a438";
+  ctx.strokeStyle = "white";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, -17);
+  ctx.lineTo(9, 10);
+  ctx.lineTo(0, 6);
+  ctx.lineTo(-9, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Paint either the main interactive flight map or the miniature overview canvas. */
+function paint(canvas, isMini, timeMs) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+
+  const ctx = canvas.getContext("2d");
+  const ratio = Math.min(devicePixelRatio, 2);
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+  const bounds = mapView.base;
+  const [x, y, z] = position;
+  const pxPerMeter = isMini
+    ? Math.min(width / bounds.w, height / bounds.h)
+    : (Math.min(width, height) / 42) * zoomLevel;
+
+  const center = isMini
+    ? [bounds.x + bounds.w / 2 - home[0], bounds.y + bounds.h / 2 - home[1]]
+    : following || Math.abs(x) * pxPerMeter > width * 0.38 || Math.abs(y) * pxPerMeter > height * 0.38
+      ? [x, y]
+      : [0, 0];
+
+  const sx = (worldX) => width / 2 + (worldX - center[0]) * pxPerMeter;
+  const sy = (worldY) => height / 2 + (worldY - center[1]) * pxPerMeter;
+
+  ctx.fillStyle = "#27382d";
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(aerial, sx(bounds.x - home[0]), sy(bounds.y - home[1]), bounds.w * pxPerMeter, bounds.h * pxPerMeter);
+  ctx.fillStyle = "#14261f40";
+  ctx.fillRect(0, 0, width, height);
+
+  if (isMini) {
+    ctx.save();
+    ctx.translate(sx(x), sy(y));
+    ctx.beginPath();
+    ctx.arc(0, 0, 4, 0, 7);
+    ctx.fillStyle = "#f5b739";
+    ctx.fill();
+    ctx.strokeStyle = "white";
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  const scaleMeters = pxPerMeter < 4 ? 25 : pxPerMeter < 12 ? 10 : pxPerMeter < 30 ? 5 : 2;
+  $("#scale").style.width = `${scaleMeters * pxPerMeter}px`;
+  $("#scale").textContent = `${scaleMeters} m`;
+
+  ctx.beginPath();
+  for (const [px, py] of path) ctx.lineTo(sx(px), sy(py));
+  ctx.lineCap = "round";
+  ctx.strokeStyle = "#223b31a0";
+  ctx.lineWidth = 5;
+  ctx.stroke();
+  ctx.strokeStyle = "#fbe9a5";
+  ctx.lineWidth = 2.6;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(sx(0), sy(0), 13, 0, 7);
+  ctx.fillStyle = "#255738";
+  ctx.fill();
+  ctx.strokeStyle = "white";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = "white";
+  ctx.textAlign = "center";
+  ctx.font = "bold 13px system-ui";
+  ctx.fillText("H", sx(0), sy(0) + 5);
+
+  drawVirtualDrone(ctx, sx, sy, x, y, z, timeMs);
+}
+
+/** Render interpolated SITL position on main and overview canvases at ~33 FPS. */
+function renderFrame(timeMs) {
+  if (timeMs - lastFrame > FRAME_STEP_MS) {
+    lastFrame = timeMs;
+    if (info?.xyz) {
+      position = position.map((val, idx) => val + (info.xyz[idx] - val) * POSITION_SMOOTHING);
+    }
+    if (mapView && aerial.naturalWidth) {
+      paint($("#map"), false, timeMs);
+      paint($("#mini"), true, timeMs);
+    }
+  }
+  requestAnimationFrame(renderFrame);
+}
+
+$(".keys").innerHTML = Object.entries(movements)
+  .map(([key, label]) =>
+    btn("move:" + key, `<strong>${esc(controlLabel(key))}</strong>${label}`, null, "outline"),
+  )
+  .join("");
+bindSimButtons();
+
+$("#edit").onclick = editKeys;
+dialog.onclick = (ev) => {
+  if (ev.target.closest('[data-do="close"]')) dialog.close();
+};
+$("#themeButton").onclick = () => {
+  document.documentElement.dataset.theme =
+    document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+};
+$("#follow").onclick = () => {
+  following = !following;
+  $("#follow").textContent = following ? "Home" : "Follow";
+};
+$("#in").onclick = () => (zoomLevel = Math.min(2, zoomLevel * 1.5));
+$("#out").onclick = () => (zoomLevel = Math.max(0.1, zoomLevel / 1.5));
+
+for (const name of ["demo", "takeoff", "land", "hold"]) {
+  $("#" + name).onclick = () => {
+    clearInput();
+    action = name;
+  };
+}
+
+$("#reconnect").onclick = () => {
+  $("#hold").disabled = false;
+  connect();
+};
+
+window.addEventListener("gamepaddisconnected", () => {
+  clearInput();
+  action = "land";
+});
+window.addEventListener("blur", () => {
+  clearInput();
+  if (info?.armed) action = "land";
+});
+window.addEventListener("pagehide", () => ws?.close());
+
+setInterval(() => {
+  if (ws?.readyState !== 1 || document.hidden || ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
+  const axes = sim.active && document.hasFocus() && !dialog.open ? inputAxes(performance.now()) : {};
+  ws.send(
+    JSON.stringify({
+      at: Date.now(),
+      action,
+      axes: [axes.right || 0, axes.forward || 0, axes.climb || 0, axes.yaw || 0],
+    }),
+  );
+  action = "";
+}, CONTROL_SEND_INTERVAL_MS);
+
+fetch("/terrain")
+  .then((res) => res.json())
+  .then((data) => {
+    mapView = data;
+    home = [data.base.x + data.base.w / 2, data.base.y + data.base.h / 2];
+    aerial.src = "/aerial";
+    requestAnimationFrame(renderFrame);
+  });
+
+connect();

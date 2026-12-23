@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+sleep 5
+trap 'nmcli --wait 50 connection up FarmDrone ifname wlan0' EXIT
+nmcli --wait 50 connection up uuid "$(cat /etc/f450-tls/home)" ifname wlan0
+systemctl start f450-cert.service

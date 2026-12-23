@@ -1,0 +1,17 @@
+[Unit]
+Description=Farm Drone local dashboard
+After=local-fs.target
+[Service]
+User=dronepi
+UMask=0077
+RuntimeDirectory=farm-confirm
+RuntimeDirectoryMode=0700
+WorkingDirectory=/home/dronepi/.local/share/dronepi/wireless/bundle/site
+Environment=PYTHONPATH=/home/dronepi/.local/share/dronepi/wireless/lib
+Environment=FARM_HARDWARE=1
+EnvironmentFile=/etc/farmdrone/dashboard.env
+ExecStart=/home/dronepi/.local/share/dronepi/current/.venv/bin/python -m gunicorn -w 1 --threads 16 --timeout 0 --bind 127.0.0.1:8080 wireless:app
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=multi-user.target

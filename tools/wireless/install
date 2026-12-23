@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+cd /home/dronepi/.local/share/dronepi/wireless
+(( $(df --output=avail -B1 . | tail -1) >= 1000000000 )) || { echo "Need 1 GB free before activation."; exit 1; }
+(cd bundle && sha256sum --check --quiet manifest)
+test ! -e /etc/farmdrone || { echo "Already installed. Use the hotspot activation command."; exit 1; }
+if nmcli con show FarmDrone >/dev/null 2>&1; then echo "Existing FarmDrone profile. Stopping."; exit 1; fi
+mapfile -t settings < ../current/.settings
+install -d -m 0755 /etc/farmdrone
+install -m755 proxy/usr/sbin/nginx /etc/farmdrone/nginx
+install -m644 bundle/config/{activate,nginx.conf} /etc/farmdrone/
+install -m640 -g dronepi bundle/private/{server.key,server.crt,users} /etc/farmdrone/
+printf 'DRONE_PORT=%s\nDRONE_BAUD=%s\nDRONE_REQUEST_STREAMS=%s\n' "${settings[@]}" > /etc/farmdrone/dashboard.env
+install -m644 bundle/config/*.service /etc/systemd/system/
+install -m755 bundle/config/dispatcher /etc/NetworkManager/dispatcher.d/91-farmdrone
+systemctl daemon-reload
+umask 077
+uuid=$(cat /proc/sys/kernel/random/uuid)
+cat > /etc/NetworkManager/system-connections/FarmDrone.nmconnection <<NETWORK
+[connection]
+id=FarmDrone
+uuid=$uuid
+type=wifi
+interface-name=wlan0
+autoconnect=false
+[wifi]
+mode=ap
+band=bg
+ssid=FarmDrone
+powersave=2
+[wifi-security]
+key-mgmt=wpa-psk
+proto=rsn;
+pairwise=ccmp;
+psk=$(cat bundle/private/wifi)
+[ipv4]
+address1=10.42.0.1/24
+method=shared
+never-default=true
+[ipv6]
+method=disabled
+NETWORK
+nmcli connection load /etc/NetworkManager/system-connections/FarmDrone.nmconnection
+nmcli -g GENERAL.DBUS-PATH device show wlan0
+runuser -u dronepi -- env XDG_RUNTIME_DIR=/run/user/$(id -u dronepi) systemctl --user stop dronepi-dashboard.service || true
+if ss -ltn 'sport = :8080' | grep -q LISTEN; then echo "Old server still running."; exit 1; fi
+systemctl enable --now farmdashboard
+for i in {1..450}; do
+ if curl -fs --max-time 3 http://127.0.0.1:8080/api/status >/dev/null; then
+    echo "Dashboard ready. You can now switch Wi-Fi."
+    exit 0
+ fi
+ sleep 1
+done
+echo "Check journalctl -u farmdashboard."
+exit 1

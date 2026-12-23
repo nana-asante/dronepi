@@ -1,0 +1,92 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+trap 'echo "Account preflight failed at $LINENO" >&2' ERR
+site="$HOME/.local/share/dronepi/wireless/bundle/site"
+conf=/etc/farmdrone/nginx.conf
+dns=/etc/NetworkManager/dnsmasq-shared.d/90-f450.conf
+python="$HOME/.local/share/dronepi/current/.venv/bin/python"
+export PYTHONPATH="$HOME/.local/share/dronepi/wireless/lib"
+conf_host=$(awk '/^[[:space:]]*server_name[[:space:]]+/ {sub(/;$/, "", $2); print $2; exit}' "$conf")
+host="${F450_HOST:-$conf_host}"
+[[ "$host" =~ ^[a-z0-9-]{1,63}\.duckdns\.org$ ]]
+test -r /etc/farmdrone/users
+grep -q '^farmer:\$apr1\$' /etc/farmdrone/users
+grep -q "server_name $host;" "$conf"
+test "$(systemctl show farmdashboard -p WorkingDirectory --value)" = "$(realpath "$site")"
+grep -q 'proxy_pass http://127.0.0.1:8080;' "$conf"
+sed -i "s/10\.42\.0\.1/$host/g" app.py wireless.py
+sed -e '/auth_basic /d' -e '/auth_basic_user_file/d' -e 's/Referrer-Policy no-referrer/Referrer-Policy same-origin/' -e 's/X-F450-User \$remote_user/X-F450-User ""/' "$conf" >new.conf
+if ! grep -q 'ssl_session_cache' new.conf; then
+ sed -i 's/ssl_protocols TLSv1\.2 TLSv1\.3;/ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_session_cache shared:SSL:2m;\n    ssl_session_timeout 10m;\n    keepalive_timeout 30s;/' new.conf
+fi
+mkdir backup
+cp "$conf" backup/nginx.conf
+for f in app.py wireless.py cockpit_auth.py telemetry.py camera.py templates/fpv.html templates/account.html static/fpv/deck.css static/fpv/deck.js static/fpv/flight-preview.mjs static/fpv/bench.mjs static/fpv/pilot.mjs static/fpv/conversation.mjs; do
+ if test -f "$site/$f"; then cp "$site/$f" "backup/$(basename "$f")"; fi
+done
+ln -s "$site"/{area.py,controller_params.py,pi_bridge.py,sim_language.py} .
+F450_HOST="$host" "$python" - <<'PY'
+import os, wireless, cockpit_auth
+h={'Host':os.environ['F450_HOST'],'X-Forwarded-Proto':'https'}
+c=wireless.app.test_client()
+assert b'Set up your account' in c.get('/',headers=h).data
+assert c.get('/api/status',headers=h).status_code==401
+assert c.get('/stream',headers=h).status_code==401
+assert not cockpit_auth.bootstrap_ok('not-a-real-password')
+PY
+sudo -S -p '' -v
+sudo -n /etc/farmdrone/nginx -t -p /run/farmproxy/ -e stderr -c "$PWD/new.conf"
+rollback(){
+ echo "Reverting at line $1" >&2
+ trap - ERR
+ set +e
+ sudo -n install -m644 backup/nginx.conf "$conf"
+ sudo -n systemctl restart farmproxy || { sudo -n systemctl stop farmproxy; exit 1; }
+ for f in app.py wireless.py cockpit_auth.py telemetry.py camera.py; do
+  if test -f "backup/$f"; then cp "backup/$f" "$site/"; else rm -f "$site/$f"; fi
+ done
+ for f in fpv.html account.html; do
+  if test -f "backup/$f"; then cp "backup/$f" "$site/templates/"; else rm -f "$site/templates/$f"; fi
+ done
+ for f in deck.css deck.js flight-preview.mjs bench.mjs pilot.mjs conversation.mjs; do
+  if test -f "backup/$f"; then cp "backup/$f" "$site/static/fpv/"; fi
+ done
+ sudo -n systemctl restart farmdashboard
+ exit 1
+}
+trap 'rollback "$LINENO"' ERR
+cp app.py wireless.py cockpit_auth.py telemetry.py camera.py "$site/"
+cp templates/{account.html,fpv.html} "$site/templates/"
+cp static/fpv/{deck.css,deck.js,flight-preview.mjs,bench.mjs,pilot.mjs,conversation.mjs} "$site/static/fpv/"
+sudo -n systemctl restart farmdashboard
+ready(){
+ curl -fs --max-time 2 -H "Host: $host" -H 'X-Forwarded-Proto: https' http://127.0.0.1:8080/ | grep -Eq 'Set up your account|Welcome back'
+}
+for i in {1..45}; do if ready; then break; fi; sleep 1; done
+ready
+test "$(curl -sS -H "Host: $host" -H 'X-Forwarded-Proto: https' -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/status)" = 401
+echo 'Session guard verified' >&2
+if ! cmp -s new.conf "$conf"; then
+ sudo -n install -m644 new.conf "$conf"
+ sudo -n systemctl restart farmproxy
+fi
+https(){ curl --max-time 4 --resolve "$host:443:10.42.0.1" -s "$@"; }
+for i in {1..15}; do if https "https://$host/" | grep -Eq 'Set up your account|Welcome back'; then break; fi; sleep 1; done
+https "https://$host/" | grep -Eq 'Set up your account|Welcome back'
+test "$(https -o /dev/null -w '%{http_code}' "https://$host/api/status")" = 401
+test "$(https -o /dev/null -w '%{http_code}' "https://$host/stream")" = 401
+echo 'HTTPS setup screen and camera protection verified' >&2
+sudo -n /usr/sbin/iw dev wlan0 set power_save off >/dev/null 2>&1 || true
+sudo -n nmcli connection modify FarmDrone wifi.powersave 2 >/dev/null 2>&1 || true
+if test -f "$dns" && grep -q '^address=/captive\.apple\.com/' "$dns"; then
+ grep -v '^address=/captive\.apple\.com/' "$dns" > new-dns.conf
+ grep -q "^address=/${host//./\\.}/10\.42\.0\.1$" new-dns.conf
+ sudo -n install -m644 new-dns.conf "$dns"
+ echo 'RELOAD_AP'
+fi
+band=$(nmcli -g 802-11-wireless.band con show FarmDrone 2>/dev/null || true)
+chan=$(nmcli -g 802-11-wireless.channel con show FarmDrone 2>/dev/null || true)
+if test "$band" != "bg" || { test -n "$chan" && test "$chan" != "0"; }; then
+ echo 'RESTORE_24GHZ'
+fi

@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+# Keeps running after SSH disconnects. The AP is not a boot choice until verified.
+test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/status)" = 200
+nmcli connection modify FarmDrone connection.autoconnect no
+rm -f /run/farm-confirm/ok
+checkpoint=$(busctl call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager CheckpointCreate aouu 1 "$(nmcli -g GENERAL.DBUS-PATH device show wlan0)" 240 0 | cut -d'"' -f2)
+test -n "$checkpoint"
+nmcli --wait 35 connection up FarmDrone
+systemctl start farmproxy.service
+for i in {1..190}; do
+ if test -f /run/farm-confirm/ok; then
+    busctl call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager CheckpointDestroy o "$checkpoint"
+    nmcli connection modify FarmDrone connection.autoconnect yes connection.autoconnect-priority 999
+    echo "FarmDrone confirmed and enabled."
+    exit 0
+ fi
+ sleep 1
+done
+busctl call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager CheckpointRollback o "$checkpoint"

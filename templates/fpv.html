@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <link rel="icon" href="data:," /><title>F450 · Flight deck</title
+  ><link rel="stylesheet" href="/static/fpv/deck.css" />
+  <header>
+    <strong
+      ><svg
+        width="32"
+        height="32"
+        viewBox="0 0 32 32"
+        fill="none"
+        stroke="#ff9626"
+        stroke-width="2.6"
+      >
+        <path d="M7 7L25 25M7 25L25 7" />
+        <circle cx="7" cy="7" r="5" />
+        <circle cx="25" cy="25" r="5" />
+        <circle cx="7" cy="25" r="5" />
+        <circle cx="25" cy="7" r="5" /></svg
+      >F450</strong
+    >
+    <nav>
+      <a href="#flight">Flight test</a><a href="#simulation">Simulation</a
+      ><a href="#logs">Logs</a>
+    </nav>
+    <span id="state"></span><time></time><small>APM 2.5 · Clone</small
+    ><button id="theme" title="Toggle theme">☼</button>
+    {% if g.pilot %}<a href="/account" title="Account and sign out" aria-label="Account and sign out" style="color:var(--accent);font-size:14px;text-decoration:none">Account</a>{% endif %}
+  </header>
+  <main>
+    <section>
+      <h3>
+        <b>01</b> Camera <small id="feed"></small
+        ><button id="connect">Connect Pi</button>
+      </h3>
+      <div class="view" id="cam">
+        <img hidden alt="Pi camera" />
+        <div id="offline">Waiting for camera</div>
+        <i></i><label id="hud"></label>
+      </div>
+    </section>
+    <section>
+      <h3>
+        <b>02</b> Spatial view <small id="depth"></small
+        ><button id="resetView" title="Reset orbit">⟳</button>
+      </h3>
+      <div class="view" id="space">
+        <label>Drag to orbit · Scroll to zoom</label>
+      </div>
+    </section>
+    <section>
+      <h3>
+        <b>03</b> GPS map <small id="scale"></small><button id="plus">+</button
+        ><button id="minus">−</button>
+      </h3>
+      <div class="view" id="map"><canvas></canvas><label id="fix"></label></div>
+    </section>
+    <aside>
+      <h2>Telemetry <small id="rate"></small></h2>
+      <div id="metrics"></div>
+    </aside>
+    <section id="rec">
+      <h2>
+        Flight recorder
+        <select>
+          <option>30 s</option>
+          <option>60 s</option>
+          <option>10 s</option></select
+        ><button id="pause">Ⅱ Pause</button><small id="legend"></small
+        ><button id="save">↓ CSV</button>
+      </h2>
+      <div id="plot"><canvas></canvas></div>
+      <div id="event" role="status"></div>
+    </section>
+  </main>
+  <article hidden>
+    <h2>Session logs <button id="download">↓ JSON</button></h2>
+    <div id="history"></div>
+  </article>
+  <footer>
+    <button id="keys">⌨　WASD</button><button id="ground">Take off</button
+    ><button id="reset">Reset</button
+    ><input
+      aria-label="Flight instruction"
+      placeholder="Take off to 3 m, then fly forward 5 m"
+      maxlength="200"
+    /><button id="go">Send</button
+    ><button id="stop">Stop</button>
+  </footer>
+  <dialog>
+    <h2>
+      Simulator controls
+      <button onclick="this.closest('dialog').close()">Close</button>
+    </h2>
+    <p>
+      W / S　 Forward / back<br />A / D　 Strafe left / right<br />↑ / ↓　 Climb
+      / descend<br />Q / E　 Turn left / right<br />Space or Esc　 Stop<br />Hands-free　 Speak between replies
+    </p>
+    Reset starts on the pad with motors off. Select Take off, then Run in sim. Try “take off”, “climb
+    two meters”, “turn left 90 degrees then go forward three meters”, “hover” or
+    “land”. One or two actions run immediately. Three or more wait for approval. Turns default to 45°, movement to 0.5 m and waits to 3 seconds. Manual input cancels it.
+    <p>
+      Voice recognition may send audio to your browser provider. Simulator
+      limits are ±50 m horizontally and 20 m high. No aircraft connection.
+    </p>
+  </dialog>
+  <script type="module" src="/static/fpv/deck.js"></script>
+</html>

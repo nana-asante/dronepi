@@ -1,0 +1,32 @@
+#!/bin/zsh
+# Install the Connect to F450 browser handoff button into the Pi's welcome page.
+set -euo pipefail
+cd "${0:A:h}"
+
+if [[ -f ../../.env ]]; then
+  set -a
+  source ../../.env
+  set +a
+fi
+
+export SSH_ASKPASS="$PWD/password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+sshpi=(/usr/bin/ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=dronepi.local -o NumberOfPasswordPrompts=1 -o ConnectTimeout=6 -o ControlMaster=auto -o ControlPersist=90 -o ControlPath="$HOME/.ssh/f450-button-%C" dronepi@10.42.0.1)
+
+for i in {1..300}; do
+  if /usr/sbin/ipconfig getifaddr en0 | grep -q '^10\.42\.0\.' && curl -fs --max-time 2 http://10.42.0.1/welcome | grep -q 'id="secure"'; then
+    dir=$("${sshpi[@]}" 'mktemp -d .f450-button.XXXXXXXX')
+    [[ "$dir" =~ '^\.f450-button\.[a-zA-Z0-9]{8}$' ]] || exit 1
+    COPYFILE_DISABLE=1 tar --no-xattrs -cf - button.js update.py | "${sshpi[@]}" "cd $dir && tar xmf -"
+    host="${F450_HOST:-}"
+    if [[ -z "$host" ]]; then
+      host=$("${sshpi[@]}" "awk '/^[[:space:]]*server_name[[:space:]]+/ {sub(/;$/, \"\", \$2); print \$2; exit}' /etc/farmdrone/nginx.conf")
+    fi
+    [[ "$host" =~ '^[a-z0-9-]{1,63}\.duckdns\.org$' ]]
+    "$SSH_ASKPASS" | "${sshpi[@]}" "cd $dir && F450_HOST=$host python3 update.py"
+    curl -fsS --max-time 4 http://10.42.0.1/welcome | grep -q 'F450 desktop browser handoff'
+    echo 'Live button verified'
+    curl -q --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{remote_ip} %{http_code}\n' "https://$host/"
+    exit
+  fi
+  sleep 3
+done

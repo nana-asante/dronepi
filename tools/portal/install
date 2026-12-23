@@ -1,0 +1,74 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+step(){ echo "Step: $1" >&2; }
+step "Checking dashboard directory and storage"
+trap 'echo "Preflight failed on line $LINENO" >&2' ERR
+cd "$(dirname "$0")"
+site=../site
+etc=/etc/farmdrone
+dns=/etc/NetworkManager/dnsmasq-shared.d/90-f450.conf
+test -f "$site/wireless.py"
+test "$(systemctl show farmdashboard -p WorkingDirectory --value)" = "$(realpath "$site")"
+free=$(df --output=avail -B1 . | tail -1)
+echo "Free bytes: $free"
+if (( free < 512 * 1024 * 1024 )); then
+  echo "Less than 512 MiB free after staging. No dashboard changes made." >&2
+  exit 1
+fi
+step "Checking Python and cockpit files"
+export PYTHONPATH="$HOME/.local/share/dronepi/wireless/lib"
+python="$HOME/.local/share/dronepi/current/.venv/bin/python"
+(cd payload && "$python" -c 'import wireless; assert wireless.app.test_client().get("/").status_code==200')
+step "Checking restart permission"
+sudo -S -p '' -v
+step "Validating web server configuration" 
+sudo -n "$etc/nginx" -t -p /run/farmproxy/ -e stderr -c "$PWD/nginx.conf"
+step "Saving previous dashboard"
+mkdir backup
+cp -a "$site"/*.py backup/
+cp "$etc/nginx.conf" backup/
+if test -f "$dns"; then cp "$dns" backup/dns; fi
+rollback(){
+  echo "Failed near line $1. Attempting rollback." >&2
+  trap - ERR
+  set +e
+  cp backup/*.py "$site/"
+  if test -d backup/fpv; then mv "$site/static/fpv" failed-fpv; mv backup/fpv "$site/static/"; fi
+  if test -f backup/fpv.html; then cp backup/fpv.html "$site/templates/"; fi
+  sudo -n install -m644 backup/nginx.conf "$etc/nginx.conf"
+  if test -f backup/dns; then sudo -n install -m644 backup/dns "$dns"; else sudo -n rm -f "$dns"; fi
+  sudo -n systemctl restart farmdashboard farmproxy
+  exit 1
+}
+trap 'rollback "$LINENO"' ERR
+step "Installing cockpit"
+if test -d "$site/static/fpv"; then mv "$site/static/fpv" backup/; fi
+if test -f "$site/templates/fpv.html"; then cp "$site/templates/fpv.html" backup/; fi
+mv payload/static/fpv "$site/static/"
+cp payload/templates/fpv.html "$site/templates/"
+cp payload/*.py "$site/"
+sudo -n install -m644 welcome.html "$etc/welcome.html"
+sudo -n install -m644 nginx.conf "$etc/nginx.conf"
+sudo -n install -D -m644 probes.conf "$dns"
+step "Starting the cockpit service"
+sudo -n systemctl restart farmdashboard
+for i in {1..45}; do
+  if curl -fs --max-time 2 http://127.0.0.1:8080/api/status | grep -q direct_pi; then break; fi
+  sleep 1
+done
+curl -fs --max-time 3 http://127.0.0.1:8080/api/status | grep -q direct_pi
+step "Waiting for the hotspot web server"
+sudo -n systemctl restart farmproxy
+for i in {1..25}; do
+  if curl -fs --max-time 3 http://10.42.0.1/welcome | grep -q "Connect to F450" &&
+     curl -fs --max-time 3 http://10.42.0.1/portal-status | grep -q connected &&
+     curl -fs --max-time 3 http://10.42.0.1/sim | grep -q "Flight deck"; then
+    step "Verified welcome page, telemetry and simulator"
+    exit 0
+  fi
+  sleep 1
+done
+curl -fsS --max-time 3 http://10.42.0.1/welcome -o /dev/null
+echo "Web service did not pass all checks" >&2
+false

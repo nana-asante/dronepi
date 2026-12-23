@@ -1,0 +1,8 @@
+#!/bin/bash
+[[ "$1" == wlan0 ]] || exit 0
+case "$2" in
+ up) if [[ "$CONNECTION_ID" == FarmDrone ]]; then
+     systemctl start --no-block farmproxy.service
+     else systemctl stop --no-block farmproxy.service; fi ;;
+ down) systemctl stop --no-block farmproxy.service ;;
+esac

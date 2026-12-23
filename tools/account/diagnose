@@ -1,0 +1,46 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}/../.."
+mkdir -p data
+out="$PWD/data/diagnose.log"
+{
+  echo "=== TIMESTAMP ==="
+  date -Iseconds
+  echo "=== MAC NETWORK ==="
+  /usr/sbin/ipconfig getifaddr en0 || echo "en0: no IPv4"
+  /sbin/ifconfig en0 | grep -E 'status:|ether |inet ' || true
+  echo "=== F450-browser.log (last 30) ==="
+  tail -n 30 "$HOME/Library/Logs/F450-browser.log" 2>/dev/null || echo "missing"
+  echo "=== COCKPIT.PY DIFF ==="
+  diff -u tools/handoff/cockpit.py "$HOME/Library/Application Support/F450/cockpit.py" 2>&1 || true
+  if /usr/sbin/ipconfig getifaddr en0 2>/dev/null | grep -q '^10\.42\.0\.'; then
+    echo "=== PI DIAGNOSTICS ==="
+    export SSH_ASKPASS="$PWD/tools/account/password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+    sshpi=(/usr/bin/ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=dronepi.local -o NumberOfPasswordPrompts=2 -o ConnectTimeout=6 -o ControlMaster=auto -o ControlPersist=90 -o ControlPath="$HOME/.ssh/f450-login-%C" dronepi@10.42.0.1)
+    "${sshpi[@]}" '
+      echo "-- uptime & throttle --"
+      uptime
+      vcgencmd get_throttled 2>/dev/null || true
+      echo "-- wlan0 --"
+      /usr/sbin/iw reg get 2>/dev/null || true
+      /usr/sbin/iw dev wlan0 info 2>/dev/null || true
+      /usr/sbin/iw dev wlan0 get power_save 2>/dev/null || true
+      /usr/sbin/iw dev wlan0 station dump 2>/dev/null || true
+      echo "-- nmcli FarmDrone --"
+      nmcli -f connection.id,connection.autoconnect,802-11-wireless.band,802-11-wireless.channel,802-11-wireless.powersave con show FarmDrone 2>/dev/null || true
+      echo "-- 5GHz channels --"
+      /usr/sbin/iw list 2>/dev/null | grep -E "Band |5[0-9]{3}(\.[0-9]+)? MHz" || true
+      echo "-- serial & api status --"
+      ls -la /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true
+      curl -sS --max-time 3 http://127.0.0.1:8080/api/status || true
+      echo ""
+      echo "-- farmdashboard / farmproxy / NM logs (last 30m) --"
+      journalctl -u farmdashboard -u farmproxy -u NetworkManager --since "30 min ago" --no-pager | tail -n 100 || true
+      echo "-- dmesg --"
+      dmesg -T 2>/dev/null | grep -iE "usb|tty|acm|brcm|wlan|volt|throttl|under|oom|deauth|disassoc" | tail -n 50 || true
+    ' || echo "SSH failed"
+  else
+    echo "=== NOT ON FARMDRONE ==="
+  fi
+} > "$out" 2>&1
+echo "Saved diagnostic report to $out"

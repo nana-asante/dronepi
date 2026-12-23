@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>F450 · Virtual flight</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <style>
+      body {
+        display: grid;
+        grid-template-rows: 60px minmax(0, 1fr);
+        background: var(--paper);
+        overflow: auto;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 20px;
+        gap: 15px;
+        border-bottom: 1px solid var(--line);
+      }
+      header b {
+        font-size: 19px;
+      }
+      header span {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      header small {
+        margin-left: auto;
+      }
+      #layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 326px;
+        min-height: 0;
+      }
+      #side {
+        padding: 20px;
+        overflow: auto;
+      }
+      #stage {
+        display: grid;
+        grid-template-rows: minmax(0, 1fr) auto;
+        min-width: 0;
+      }
+      #surfaceLab {
+        position: relative;
+        overflow: hidden;
+        background: #253328;
+      }
+      canvas {
+        width: 100%;
+        height: 100%;
+        position: absolute;
+        inset: 0;
+      }
+      #phase,
+      #mapButtons,
+      #scale,
+      #credit {
+        position: absolute;
+        background: var(--paper);
+        border: 1px solid var(--edge);
+        padding: 9px 14px;
+        border-radius: 6px;
+      }
+      #phase {
+        left: 16px;
+        top: 16px;
+        font-weight: 650;
+      }
+      #mapButtons {
+        top: 16px;
+        right: 16px;
+        padding: 2px;
+      }
+      #scale {
+        bottom: 15px;
+        left: 16px;
+        font-size: 12px;
+        text-align: center;
+        padding: 4px;
+      }
+      #credit {
+        right: 16px;
+        bottom: 15px;
+        padding: 4px 8px;
+        font-size: 11px;
+      }
+      #stats {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        padding: 15px 22px;
+        gap: 8px;
+      }
+      #stats b {
+        font-size: 21px;
+        display: block;
+        font-variant-numeric: tabular-nums;
+      }
+      #overview {
+        height: 142px;
+        position: relative;
+        overflow: hidden;
+        border-radius: 6px;
+        margin: 0 0 16px;
+      }
+      #overview span {
+        position: absolute;
+        left: 8px;
+        bottom: 6px;
+        padding: 2px 6px;
+        background: var(--paper);
+        border-radius: 3px;
+        font-size: 11px;
+      }
+      #side p {
+        font-size: 13px;
+        margin: 9px 0 15px;
+      }
+      #side .full {
+        margin-top: 6px;
+      }
+      #side .keys button {
+        min-height: 48px;
+      }
+      #side h2 {
+        font-size: 20px;
+      }
+      #side .row {
+        margin-top: 15px;
+      }
+      #side hr {
+        border: none;
+        border-top: 1px solid var(--line);
+        margin: 15px 0;
+      }
+      #note {
+        display: block;
+        line-height: 1.5;
+      }
+      @media (max-width: 800px) {
+        body {
+          display: block;
+        }
+        header {
+          height: 56px;
+        }
+        header small,
+        #overview {
+          display: none;
+        }
+        #layout {
+          display: block;
+        }
+        #surfaceLab {
+          height: 51dvh;
+        }
+        #stats {
+          padding: 8px;
+        }
+        #stats b {
+          font-size: 15px;
+        }
+        #side {
+          padding: 12px;
+        }
+        #credit {
+          font-size: 9px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <b>F450</b><span>Simulation only</span><small>ArduCopter 4.6.3 · Mac</small
+      ><button id="themeButton" title="Switch theme">◐</button>
+    </header>
+    <div id="layout">
+      <div id="stage">
+        <div id="surfaceLab">
+          <canvas id="map"></canvas>
+          <div id="phase">Starting simulator…</div>
+          <div id="mapButtons">
+            <button id="out" title="Zoom out">−</button><button id="follow">Follow</button
+            ><button id="in" title="Zoom in">+</button>
+          </div>
+          <div id="scale"></div>
+          <div id="credit">USDA NAIP · Offline</div>
+        </div>
+        <div id="stats">
+          <div><small>Height</small><b id="height">—</b></div>
+          <div><small>Speed</small><b id="speed">—</b></div>
+          <div><small>Heading</small><b id="yaw">—</b></div>
+          <div><small>To home</small><b id="distance">—</b></div>
+        </div>
+      </div>
+      <section class="practice" id="side">
+        <div id="overview"><canvas id="mini"></canvas><span>Flight overview</span></div>
+        <h2>Virtual flight</h2>
+        <p id="help">Waiting for the virtual GPS and position estimate.</p>
+        <button class="primary full" id="demo" disabled>Fly a demo circuit</button>
+        <button class="outline full" id="takeoff" disabled>Take off manually</button>
+        <button class="outline full" id="hold" hidden>Take control</button>
+        <button class="primary full" id="land" hidden>Land here</button>
+        <button class="primary full" id="reconnect" hidden>Reconnect</button>
+        <div class="row">
+          <strong>Flight controls</strong><button id="edit" class="text">Edit keys</button>
+        </div>
+        <div class="keys"></div>
+        <small id="note">No connection to the physical aircraft.</small>
+      </section>
+    </div>
+    <dialog>
+      <form id="editor"><div id="modal"></div></form>
+    </dialog>
+    <script src="/static/ui.js"></script>
+    <script src="/static/simulation.js"></script>
+    <script src="/static/flight.js"></script>
+    <script src="/static/virtual.js"></script>
+  </body>
+</html>

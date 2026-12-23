@@ -1,0 +1,4 @@
+-r requirements-telemetry.txt
+Flask-Sock==0.7.0
+gunicorn==27.0.1
+# Pi OS provides python3-av, Flask and Picamera2 through system-site-packages.

@@ -1,0 +1,19 @@
+#!/bin/zsh
+set -euo pipefail
+umask 077
+cd "${0:A:h}"
+report="$HOME/Library/Logs/F450-Setup.log"
+mkdir -p "$HOME/Library/Logs"
+exec 2>"$report"
+echo "F450 setup $(date)" >&2
+export SSH_ASKPASS="$PWD/password" SSH_ASKPASS_REQUIRE=force DISPLAY=local
+remote=(/usr/bin/ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=dronepi.local -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ControlMaster=auto -o ControlPersist=120 -o ControlPath="$HOME/.ssh/f450-portal-%C" dronepi@10.42.0.1)
+echo "Connecting to the trusted Pi on FarmDrone" >&2
+stage=$("${remote[@]}" 'set -e; systemctl is-active -q farmdashboard || { echo "farmdashboard service inactive" >&2; exit 1; }; cd ~/.local/share/dronepi/wireless/bundle; mktemp -d portal.XXXXXXXX')
+[[ "$stage" =~ '^portal\.[a-zA-Z0-9]{8}$' ]] || { echo "Unexpected staging directory" >&2; exit 1; }
+dir=".local/share/dronepi/wireless/bundle/$stage"
+echo "Transferring cockpit to $stage" >&2
+"${remote[@]}" "cd $dir && tar xzf -" < portal.tar.gz
+echo "Confirming dashboard restart with the Pi account password" >&2
+"$SSH_ASKPASS" | "${remote[@]}" "bash $dir/install" >&2
+echo "Setup verified" >&2

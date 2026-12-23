@@ -14,7 +14,7 @@ python3 -m venv --system-site-packages .venv
 py="$release/.venv/bin/python"
 "$py" -m pip install --disable-pip-version-check -r requirements-telemetry.txt
 "$py" -c 'import flask, picamera2, libcamera, serial, pymavlink'
-"$py" -m unittest -v test_telemetry
+"$py" -m unittest -v test_telemetry test_dashboard
 printf '%s\n' "$2" "$3" "$4" > .settings
 previous=$(readlink "$root/current" || true)
 start_dashboard() {
