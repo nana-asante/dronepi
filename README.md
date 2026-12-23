@@ -1,12 +1,16 @@
 # DronePi · F450 FPV
 
-The default route opens the isolated FPV simulator. Flight test reads the existing camera and status routes. Use a WebGL 2 browser. Run the Python suite with `python3 -m unittest discover` in the project environment and the JavaScript suite with `node --test test_simulation.cjs test_fpv.mjs test_recordings.mjs test_conversation.mjs`. To exercise keyboard input and preview in an isolated browser profile, start the Mac cockpit on port 18747 and run `node test_typing.cjs` with Chrome and playwright-core installed.
+The default route opens the isolated FPV simulator. Flight test reads the existing camera and status routes. Use a WebGL 2 browser.
+
+- Run Python tests with `python3 -m unittest discover -p "test_*.py"` and `python3 -m unittest discover -s tools/handoff -p "test_*.py"` (with dependencies from `requirements-wireless.txt` and `flask` installed).
+- Run JavaScript unit tests with `node --test test_*.mjs` and `node test_simulation.cjs`.
+- To run the browser E2E specs against an isolated simulator profile, start the local server on port `18747` (`python3 -m flask --app app run --host 127.0.0.1 --port 18747`) and run `node test_typing.cjs` or `node test_dialogue.cjs` with Chrome and `playwright-core` installed.
 
 The local browser assets under static/fpv include Three.js 0.180.0, ONNX Runtime Web 1.22.0 and the quantized [Depth Anything V2 Small ONNX model](https://huggingface.co/onnx-community/depth-anything-v2-small). License files are alongside the assets. Relative depth is for visualization only.
 
 # F450 flight deck
 
-Open **Open F450.command** on this Mac and keep Terminal open. Use Chrome at http://127.0.0.1:18747 for microphone support. The page opens in Simulation. If an older copy is running, stop that launcher with Control-C before reopening.
+Start the local server with `python3 -m flask --app app run --host 127.0.0.1 --port 18747` (or `./tools/f450-ui open` on macOS) and open http://127.0.0.1:18747 in Chrome (recommended for Web Speech microphone support). The page opens in Simulation.
 
 ## Fly a rehearsal
 
@@ -30,7 +34,7 @@ Press **/** or click the instruction box. The interpretation appears as you type
 
 ## Conversational commands
 
-On this Mac, Simulation handles common commands immediately. When you press Enter with unfamiliar wording, the cockpit can ask the local Ollama model `qwen3:4b` to translate it. The first request can take several seconds. The local model receives your submitted text, virtual altitude and any relevant recent plan or clarification. It receives no camera feed or real aircraft controls. Browser speech recognition is a separate service.
+Simulation handles standard commands immediately in the browser. When you press Enter with unfamiliar wording, the local cockpit server can ask a local Ollama instance (`qwen3:4b` on `127.0.0.1:11434`) to translate it. The first request can take several seconds. The local model receives your submitted text, virtual altitude and any relevant recent plan or clarification. It receives no camera feed or real aircraft controls. Browser speech recognition is a separate service.
 
 Try “Hey buddy, get up in the air about three meters, scoot straight ahead five meters, hang out for two seconds and come back home and touch down.”
 
@@ -45,11 +49,11 @@ Camera 01 follows simulated roll, pitch and yaw. Choose Up 12°, Level or Down 1
 
 ## How closely does this match the F450?
 
-The local model uses selected values from the December 16 controller backup. These include a 5 m/s navigation speed, 1 m/s² horizontal acceleration, 2.5 m/s ascent, 1.5 m/s descent, 0.5 m/s landing speed and a 45° tilt limit. Estimated throttle uses the exported hover setting. The model integrates velocity and attitude at steps up to 1/120 s. Drag, yaw rate, wind and bank response are approximations. There are no measured motor curves, weight or validation flights. This model does not run ArduCopter firmware or test failsafes.
+The simulation model uses representative F450 baseline defaults: a 5 m/s navigation speed, 1 m/s² horizontal acceleration, 2.5 m/s ascent, 1.5 m/s descent, 0.5 m/s landing speed and a 45° tilt limit. Estimated throttle uses a baseline hover estimate. The model integrates velocity and attitude at steps up to 1/120 s. Drag, yaw rate, wind and bank response are approximations. There are no measured motor curves, airframe weight calibration or validation flights. This model does not run ArduCopter firmware or test failsafes.
 
 ## Map and spatial view
 
-The Offline layer provides statewide road coverage. The Mac serves 2024 Census TIGER/Line roads for all 95 Tennessee counties. The square marks the first fix and the dot or arrow marks the reported position. From first fix measures horizontal offset, not receiver accuracy. Follow centers on the aircraft. Pin returns to the first fix. Drag to pan and scroll to zoom. Local shows a metric grid. Aerial and Streets need internet and request the visible area from outside providers (TDOT, Esri or OpenStreetMap).
+The Offline layer provides statewide road coverage using bundled 2024 Census TIGER/Line roads (`static/fpv/tn/`) for all 95 Tennessee counties. The square marks the first fix and the dot or arrow marks the reported position. From first fix measures horizontal offset, not receiver accuracy. Follow centers on the aircraft. Pin returns to the first fix. Drag to pan and scroll to zoom. Local shows a metric grid. Aerial and Streets need internet and request the visible area from outside providers (TDOT, Esri or OpenStreetMap).
 
 Simulation starts on the local hangar layout. Site anchors the virtual track to latitude and longitude for geographic overlays. The default is a demo location in Iowa. The simulated obstacles stay fictional. The virtual origin is a display preference and is not written to the aircraft.
 
@@ -67,9 +71,9 @@ Set the clip start with [ and the end with ]. Export clip records silent WebM ca
 
 ## Monitor the Pi
 
-Select Flight test. Connect Pi uses the existing Mac SSH helper. A camera or controller can be offline independently. The local track begins at the first valid GPS position. Unavailable readings display a dash.
+Select Flight test. When running through a desktop SSH bridge, **Connect Pi** uses the configured `DRONE_CONNECT_HELPER` (if set) or an active loopback SSH tunnel. A camera or controller can be offline independently. The local track begins at the first valid GPS position. Unavailable readings display a dash.
 
-The spatial view uses local single-frame depth estimation. Its scale varies between frames. It does not provide metric range, a persistent map or obstacle clearance. The aircraft connection remains monitor-only. The December 16 backup and prior notes do not establish manual takeover during computer input or link-loss behavior for the APM 2.5 clone. No controller settings have been changed.
+The spatial view uses local single-frame depth estimation. Its scale varies between frames. It does not provide metric range, a persistent map or obstacle clearance. Telemetry and live video remain monitor-only; bench motor/mode actions are restricted to disarmed checks on the bench. ArduCopter controller hardware (such as legacy APM 2.5 boards) should never rely on this UI for manual takeover or failsafe behavior.
 
 
 ---
@@ -82,19 +86,26 @@ In a Python environment with Flask installed, run the dashboard from the project
 python3 -m flask --app app run --host 127.0.0.1 --port 18747
 ```
 
-Open [the local workspace](http://127.0.0.1:18747). This command leaves the camera and serial port closed. The Mac and Pi each keep their own files. A code deployment does not copy personal records between them.
+Open [the local workspace](http://127.0.0.1:18747). This command leaves the camera and serial port closed. Your computer and the Pi each keep their own files; a code deployment does not copy personal records between them.
 
-## Connect the Mac dashboard to a deployed Pi
+## Connect a local dashboard to a deployed Pi
 
-The **Open F450.command** launcher enables the Mac connection through the local SSH tunnel on port 18080. The dashboard reuses an active tunnel. If the Pi is offline, click **Connect Pi**. Sign in through the Terminal prompt. The helper checks the installed service before offering to start it after a reboot. Only type START at the prompt when the controller can safely be reopened on the bench. The helper does not install code or publish changes.
+Copy `.env.example` to `.env` (gitignored) to store workstation overrides such as `F450_HOST`, `DRONE_HOST`, `DRONE_PYTHON`, and `DRONE_CONNECT_HELPER`.
 
-To use a tunnel opened separately, set `DRONE_BRIDGE_PORT` to its local port before starting Flask on the Mac. The server reads the Pi status and camera stream via loopback.
+To forward the Pi's cockpit port over SSH to a local dashboard:
+
+```sh
+ssh -fNT -L 127.0.0.1:18080:127.0.0.1:8080 "${DRONE_HOST:-dronepi@dronepi.local}"
+DRONE_BRIDGE_PORT=18080 python3 -m flask --app app run --host 127.0.0.1 --port 18747
+```
+
+On macOS, `./tools/f450-ui connect` opens the tunnel and `./tools/f450-ui open` starts the local cockpit using `.env` defaults if present. Optional macOS LaunchAgent / TLS handoff helpers live under `tools/handoff/`. The server reads the Pi status and camera stream only via loopback (`127.0.0.1`).
 
 **Do not run a second copy of app.py on the Pi.** The deployed service already owns the camera and serial port. To check it, run `systemctl --user status dronepi-dashboard.service` and `curl -fsS http://127.0.0.1:8080/api/status` on the Pi. The Pi dashboard, camera and controller report separately. **Not detected** means the Pi found no camera at startup. The dashboard still checks for a controller heartbeat. Photos and video require fresh camera frames. Run `rpicam-hello --list-cameras` on the Pi to check detection. To inspect the camera log, use `journalctl _SYSTEMD_USER_UNIT=dronepi-dashboard.service -b --no-pager | grep -i camera`.
 
 ## Deploy from your computer
 
-After setup, run one command from any folder on your Mac or Linux computer. On `main`, it brings in teammates’ changes, deploys the combined code to your Pi and publishes your changes after the dashboard responds.
+After setup, run one command from any folder on your computer (macOS or Linux). On `main`, it brings in teammates’ changes, deploys the combined code to your Pi and publishes your changes after the dashboard responds.
 
 ```sh
 drone-deploy
@@ -191,10 +202,10 @@ Check the cyan route and say “run plan” or press Enter. The drone climbs to 
 
 “Keep going forward” maintains forward motion after takeoff. Try “keep moving left”, “continue turning right” or “stop”. The simulator checks one second of projected motion against virtual obstacles and boundaries. Esc stops immediately. Hands-free listens between spoken replies.
 
-In Flight test and Simulation, “what do you see?” sends one camera frame to Ollama on this Mac. Descriptions may be wrong. Flight test has no automatic motor or flight controls. The imagery and visual estimates are for viewing only.
+In Flight test and Simulation, “what do you see?” sends one camera frame to your local Ollama server (`qwen3-vl:2b`). Descriptions may be wrong. Flight test has no autonomous flight controls, and the imagery and visual estimates are for viewing only.
 
 ## Tennessee aerial imagery
 
 TN aerial is the default Flight test layer. It uses local copies of USGS National Agriculture Imagery Program aerial photography, not a live satellite feed. Overview tiles show broad terrain. Detail tiles are about 1.4 meters per pixel. The label shows the tile count and whether the center has detail. Missing areas fall back to Tennessee roads. The separate online Aerial and Streets layers request visible tiles from outside providers.
 
-The downloader uses a statewide grid derived from 2024 Census boundaries and never reads aircraft GPS. Downloading requires internet. While connected to FarmDrone Wi-Fi the imagery already on disk stays available in the Mac cockpit. After reconnecting to the internet, open “Resume Tennessee imagery.command” if progress has stopped. Completed tiles are skipped. The download pauses after repeated failures or when less than 20 GiB is free.
+The downloader uses a statewide grid derived from 2024 Census boundaries and never reads aircraft GPS. Any imagery already downloaded under `static/fpv/tennessee-aerial/` stays available offline while connected to FarmDrone Wi-Fi. While connected to the internet, run `python3 tools/tennessee_aerial.py` from the repository root to fetch or resume missing tiles (completed tiles are skipped, and downloads pause if fewer than 20 GiB remain free).
