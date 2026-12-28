@@ -30,6 +30,77 @@ let planner,
   follow,
   receivedAt = 0;
 let route = [];
+let cameraGate,
+  cameraWorker,
+  cameraFailed = false;
+const visionButton = $("#visionToggle"),
+  feed = $("#visionFeed"),
+  visionStatus = $("#visionStatus");
+feed.style.cssText =
+  "position:static;width:100%;height:auto;pointer-events:none";
+import("./sitl-vision.mjs").then((module) => {
+  cameraGate = module.cameraGate;
+  visionButton.disabled = false;
+});
+let gate = null;
+function stopCamera(message) {
+  cameraWorker?.terminate();
+  cameraWorker = null;
+  gate = null;
+  feed.hidden = true;
+  feed.width = 294;
+  visionStatus.textContent = message;
+  visionButton.textContent = "Use Pi camera in SITL";
+}
+function visionFault(message) {
+  if (follow) cameraFailed = true;
+  stopCamera(message);
+  // Require an explicit choice before allowing another camera-free goal.
+  gate = cameraGate();
+  visionButton.textContent = "Disable camera requirement";
+}
+visionButton.onclick = () => {
+  if (follow) return;
+  if (gate) return stopCamera("Camera off · simulation only");
+  gate = cameraGate();
+  visionButton.textContent = "Stop Pi camera";
+  visionStatus.textContent = "Loading local depth model…";
+  const worker = (cameraWorker = new Worker("/static/sitl-vision-worker.mjs", {
+    type: "module",
+  }));
+  worker.onerror = () => {
+    if (worker === cameraWorker) visionFault("Depth worker failed");
+  };
+  worker.onmessage = ({ data }) => {
+    if (worker !== cameraWorker) {
+      data.image?.close();
+      return;
+    }
+    if (data.error) return visionFault(data.error);
+    const at = data.at - performance.timeOrigin;
+    gate.push(data.detected, at);
+    feed.hidden = false;
+    const ctx = feed.getContext("2d");
+    ctx.drawImage(data.image, 0, 0, 294, 168);
+    data.image.close();
+    ctx.strokeStyle = gate.active ? "#ff7962" : "#f9e797";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(103, 37, 88, 79);
+    visionStatus.textContent =
+      (gate.active
+        ? "Foreground detected"
+        : data.detected
+          ? "Checking foreground"
+          : "Monitoring") +
+      " · " +
+      Math.round(data.score * 100) +
+      "% center · " +
+      Math.round(data.elapsed) +
+      " ms · relative only";
+    if (!follow) gate.consume();
+  };
+};
+window.addEventListener("pagehide", () => stopCamera("Camera off"));
 let boxes = [],
   mapToLocal,
   leg,
@@ -72,6 +143,7 @@ import("./sitl-goal.mjs")
 
 function stopGoal(message) {
   follow = null;
+  visionButton.disabled = !cameraGate;
   route = [];
   leg = null;
   $("#obstacleTools").hidden = true;
@@ -83,6 +155,7 @@ $("#runGoal").onclick = () => {
   if (
     follow ||
     !planner ||
+    (gate && !gate.clear(performance.now())) ||
     info?.phase !== "Ready" ||
     !info.fresh ||
     info.armed
@@ -94,6 +167,8 @@ $("#runGoal").onclick = () => {
     noticeUntil = 0;
     route = planner.compileGoal($("#goalText").value, info.yaw);
     follow = planner.followGoal(route, performance.now());
+    cameraFailed = false;
+    visionButton.disabled = true;
     clearInput();
     action = "takeoff";
     $("#stopGoal").hidden = false;
@@ -147,10 +222,12 @@ function update(snapshot) {
 
   receivedAt = performance.now();
   info = snapshot;
+  visionButton.disabled = !!follow || !!info.armed || !cameraGate;
   $("#runGoal").disabled =
     !planner ||
     !!follow ||
     !info.fresh ||
+    (gate && !gate.clear(performance.now())) ||
     info.phase !== "Ready" ||
     info.armed ||
     info.mode !== 5;
@@ -234,7 +311,10 @@ function connect() {
     for (const el of $$("button", $("#side"))) el.disabled = true;
     $("#reconnect").hidden = false;
     $("#reconnect").disabled = false;
-    if (follow) stopGoal("Stopped · connection lost");
+    if (follow) {
+      if (gate) visionFault("Simulator connection lost");
+      stopGoal("Stopped · connection lost");
+    }
     info = null;
   };
 }
@@ -520,29 +600,50 @@ setInterval(() => {
       if ((action && action !== "takeoff") || sticks.some(Boolean)) {
         stopGoal("Goal cancelled · operator control");
       } else {
-        const result = follow(info, performance.now(), boxes);
-        route = result.remaining;
-        leg = route[0];
-        $("#blockLeg").disabled =
-          !leg ||
-          info.phase !== "Manual" ||
-          Math.hypot(leg.x - info.xyz[0], leg.z - info.xyz[1]) < 10;
-        if (performance.now() >= noticeUntil) {
-          const count = boxes.length;
-          $("#obstacleStatus").textContent = count
-            ? count +
-              " obstacle" +
-              (count === 1 ? "" : "s") +
-              " · " +
-              result.detours +
-              " detour" +
-              (result.detours === 1 ? "" : "s")
-            : "Click the map to add a virtual obstacle.";
+        // A camera event is a sandbox stimulus, never a metric position estimate.
+        if (cameraFailed || (gate && !gate.fresh(performance.now()))) {
+          stopGoal("Stopped · camera unavailable");
+          action = info.phase === "Manual" ? "hold" : "land";
+        } else if (gate?.consume()) {
+          const before = boxes.length;
+          if (
+            leg &&
+            info.phase === "Manual" &&
+            Math.hypot(leg.x - info.xyz[0], leg.z - info.xyz[1]) >= 10
+          )
+            addBlock((leg.x + info.xyz[0]) / 2, (leg.z + info.xyz[1]) / 2);
+          if (before === boxes.length) {
+            stopGoal(
+              "Stopped · foreground detected without room for a virtual bypass",
+            );
+            action = info.phase === "Manual" ? "hold" : "land";
+          }
         }
-        goalState.textContent = result.label;
-        if (result.done) stopGoal(result.label);
-        if (result.action) action = result.action;
-        if (result.axes) sticks = result.axes;
+        if (follow) {
+          const result = follow(info, performance.now(), boxes);
+          route = result.remaining;
+          leg = route[0];
+          $("#blockLeg").disabled =
+            !leg ||
+            info.phase !== "Manual" ||
+            Math.hypot(leg.x - info.xyz[0], leg.z - info.xyz[1]) < 10;
+          if (performance.now() >= noticeUntil) {
+            const count = boxes.length;
+            $("#obstacleStatus").textContent = count
+              ? count +
+                " obstacle" +
+                (count === 1 ? "" : "s") +
+                " · " +
+                result.detours +
+                " detour" +
+                (result.detours === 1 ? "" : "s")
+              : "Click the map to add a virtual obstacle.";
+          }
+          goalState.textContent = result.label;
+          if (result.done) stopGoal(result.label);
+          if (result.action) action = result.action;
+          if (result.axes) sticks = result.axes;
+        }
       }
     } catch (error) {
       stopGoal("Stopped · " + error.message);

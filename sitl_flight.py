@@ -1,4 +1,5 @@
 """Mac-only virtual flight. A fresh private pseudo-terminal connects only to a child SITL process."""
+from http.client import HTTPConnection, HTTPException
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import threading
 import time
 import tty
 
-from flask import Flask, render_template, request, send_file
+from flask import Flask, Response, abort, render_template, request, send_file
 from flask_sock import Sock
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
@@ -285,6 +286,49 @@ image = None
 def index():
     """Serve the SITL interactive flight page."""
     return render_template("sitl_flight.html")
+
+
+def read_camera_frame(stream):
+    """Discard the buffered JPEG and wait for the next encoder update."""
+    for _ in range(2):
+        if stream.readline(80).strip() != b"--frame":
+            raise ValueError("Invalid camera boundary")
+        if stream.readline(100).strip().lower() != b"content-type: image/jpeg":
+            raise ValueError("Expected camera JPEG")
+        if stream.readline(4) != b"\r\n":
+            raise ValueError("Malformed frame")
+        frame = bytearray()
+        while len(frame) < 2_000_000:
+            part = stream.readline(2_000_000 - len(frame))
+            if not part:
+                raise ValueError("Camera disconnected")
+            frame.extend(part)
+            if frame.endswith(b"\xff\xd9\r\n"):
+                break
+        if not frame.startswith(b"\xff\xd8") or not frame.endswith(b"\xff\xd9\r\n"):
+            raise ValueError("Invalid camera frame")
+    return bytes(frame[:-2])
+
+
+@app.get("/sitl-camera")
+def sitl_camera():
+    """Opt-in, read-only input from the existing local SSH tunnel. No capture writes."""
+    if request.host != "127.0.0.1:18745" or request.headers.get("X-SITL-Camera") != "preview":
+        abort(403)
+    if request.headers.get("Sec-Fetch-Site") != "same-origin":
+        abort(403)
+    client = HTTPConnection("127.0.0.1", 18080, timeout=1.2)
+    try:
+        client.request("GET", "/stream", headers={"X-DronePi-Bridge":"1", "Connection":"close"})
+        with client.getresponse() as stream:
+            if stream.status != 200 or not stream.getheader("Content-Type","").startswith("multipart/x-mixed-replace"):
+                abort(503)
+            frame = read_camera_frame(stream)
+        return Response(frame, mimetype="image/jpeg", headers={"Cache-Control":"no-store"})
+    except (OSError, HTTPException, ValueError):
+        abort(503)
+    finally:
+        client.close()
 
 
 @app.get("/terrain")

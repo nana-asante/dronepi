@@ -144,7 +144,7 @@ node test_goal_scene.cjs
 
 ## Goal Agent in ArduCopter SITL (Mac)
 
-This optional page starts its own ArduCopter simulator. It accepts no physical controller address and uses a fresh temporary directory, private pseudo-terminal and local virtual inputs. Leave the Pi disconnected. From this repository, use a Python virtual environment and an ArduPilot checkout with a built Copter SITL binary.
+This optional page starts its own ArduCopter simulator. It accepts no physical controller address and uses a fresh temporary directory, private pseudo-terminal and local virtual inputs. The Pi is optional and supplies only camera images when enabled. From this repository, use a Python virtual environment and an ArduPilot checkout with a built Copter SITL binary.
 
 ```sh
 python3 -m pip install flask flask-sock -r requirements-telemetry.txt
@@ -157,6 +157,16 @@ Open **http://127.0.0.1:18745/** in one foreground tab. Wait for **Ready**, then
 - The adapter uses the shared Goal Agent to plan around four virtual hangars. It converts each step to a fixed endpoint, then checks measured position, speed, altitude and heading before advancing. Landing completion requires reported disarm near the planned endpoint. A goal without landing ends in simulated Loiter.
 - This sandbox uses a single takeoff and a minimum 2 m airborne endpoint. It does not import rendered trees or infer obstacles from imagery. The map background is illustrative. Missing imagery falls back to a grid.
 - To repeat the browser checks, close other SITL tabs, keep the server running and run `node test_sitl.cjs` with Chrome and playwright-core available. Supply quoted mission strings for additional flights. Run `node test_sitl.cjs --interrupt` for blocked destinations, cancellation and manual takeover. The test uses the isolated local simulator only.
+
+### Optional Pi camera input for the SITL Goal Agent
+
+Start the normal Pi camera service and its existing SSH tunnel on 127.0.0.1 port 18080. In the **SITL** page select **Use Pi camera in SITL** before starting a goal. The local adapter reads only the Pi's MJPEG `/stream`, discards the buffered frame and waits for a new one. No frames are saved or sent to an external service. The browser worker runs the bundled Depth Anything model one frame at a time. The preview shows the center region, foreground coverage and processing time. Use **Stop Pi camera** between flights to disconnect.
+
+The agent requires three consecutive clear observations before starting with the camera enabled. Two consecutive foreground observations trigger one event. Three clear frames allow another event. On a horizontal leg with at least 10 m remaining, the event inserts a **synthetic** obstacle halfway to the waypoint. It stays on the simulation map until cleared or the run resets. With insufficient room the goal stops. A lost feed, repeated JPEG, low-detail image or expired observation stops the camera-assisted goal. In simulated manual flight this requests a hold. During takeoff or landing it requests landing. Select **Disable camera requirement** to return to camera-free simulation after a fault.
+
+Relative foreground contrast is a heuristic. It can miss uniform, thin or off-center objects and can mistake background contrast for a hazard. The Pi view is independent of the virtual aircraft. There is no calibrated range, camera pose registration, physical collision protection or hardware actuation. Never treat a clear display as proof of clearance.
+
+With the isolated SITL server running, `node test_sitl_camera.cjs` substitutes controlled JPEGs at the camera endpoint and exercises the real ONNX worker and flight loop. `node test_sitl_camera.cjs --fault` interrupts the feed during flight. `node test_sitl_camera.cjs --quality` checks dark, low-detail and repeated images. The Python tests separately exercise the read-only adapter against a loopback MJPEG fixture.
 
 ### Dynamic obstacles in SITL
 
