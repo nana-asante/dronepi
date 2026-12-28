@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FarmDrone camera bench</title>
+<style>
+*{box-sizing:border-box}body{margin:4vh auto;padding:0 4vw;max-width:1160px;background:#112522;color:#eefbf6;font:16px/1.45 system-ui}h1{margin:0}h1+small{color:#95dfc7}main{display:grid;grid-template-columns:1.45fr 1fr;gap:24px;margin-top:24px}#view,details{background:#1c3632;padding:22px;border-radius:16px}button,input,select{font:inherit;padding:10px;border:1px solid #63897e;border-radius:8px;background:#132a26;color:inherit;margin:4px 0}button{cursor:pointer;width:100%;font-weight:550}button:disabled{opacity:.48;cursor:auto}#visionToggle,#exportBench{background:#a3f4c8;color:#122820}canvas{width:100%;border-radius:8px;margin:14px 0}summary,#rangeValue{font-weight:700;color:#a3f4c8}#visionStatus{display:block;margin:10px 0}p{margin:.7em 0}input{width:100%}@media(max-width:760px){main{display:block}}
+</style></head>
+<body><h1>FarmDrone camera bench</h1><small>Offline · camera only · no flight controls</small>
+<main><section id="view"><h3>Live camera</h3>
+<p>Connect to FarmDrone, then start the camera. Label the center box only after the scene is steady. Select Unlabeled while changing scenes.</p>
+<div id="stream"></div>
+<p>Try at least 20 labeled frames each with the center clear and blocked. Repeat with different objects and lighting.</p>
+<p>Range is optional. It applies only to the same measured square. Save the report before leaving FarmDrone.</p></section>
+{% include "camera_controls.html" %}
+</main>
+<script type="module">
+import {mountBench} from "/static/camera-bench.mjs";
+const get=id=>document.getElementById(id);
+const feed=get("visionFeed"),toggle=get("visionToggle"),status=get("visionStatus"),bench=mountBench();
+get("stream").append(toggle,feed,status);
+let worker;
+function stop(message){
+ worker?.terminate();worker=null;bench.stop();feed.hidden=true;feed.width=294;
+ status.textContent=message;toggle.textContent="Start Pi camera";
+}
+stop("Waiting for camera");toggle.disabled=false;
+toggle.onclick=()=>{
+ if(worker)return stop("Camera stopped");
+ bench.start();status.textContent="Loading local depth model…";toggle.textContent="Stop camera";
+ const current=worker=new Worker("/static/sitl-vision-worker.mjs",{type:"module"});
+ current.onerror=()=>{if(worker===current)stop("Worker failed. Open in Chrome and retry.")};
+ current.onmessage=({data})=>{
+ if(worker!==current){data.image?.close();return}
+ if(data.error)return stop(data.error+" · Check the camera tunnel and retry.");
+ bench.frame(data,data.at-performance.timeOrigin);
+ const ctx=feed.getContext("2d");feed.hidden=false;
+ ctx.drawImage(data.image,0,0,294,168);data.image.close();
+ ctx.strokeStyle=data.detected?"#ff7755":"#ffe586";ctx.lineWidth=2;ctx.strokeRect(103,37,88,79);
+ status.textContent=(data.detected?"Foreground detected":"No center detection")+" · "+Math.round(data.elapsed)+" ms · model "+Math.round(data.inferenceMs)+" ms";
+ };
+};
+window.addEventListener("pagehide",()=>stop("Closed"));
+</script></body></html>

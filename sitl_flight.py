@@ -429,5 +429,16 @@ def _main(ardupilot_root):
             child.wait(timeout=5)
 
 
+def bench_app():
+    """Only the camera reader and local assets, without the flight socket or SITL."""
+    bench = Flask(__name__)
+    bench.add_url_rule("/sitl-camera", view_func=sitl_camera)
+    bench.add_url_rule("/", view_func=lambda: render_template("camera_bench.html", offline=True))
+    return bench
+
+
 if __name__ == "__main__":
-    _main(Path(sys.argv[1]).resolve())
+    if sys.argv[1:] == ["--camera-bench"]:
+        bench_app().run(host="127.0.0.1",port=SITL_HTTP_PORT,threaded=True,use_reloader=False)
+    else:
+        _main(Path(sys.argv[1]).resolve())

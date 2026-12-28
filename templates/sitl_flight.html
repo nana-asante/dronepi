@@ -199,9 +199,7 @@
       <section class="practice" id="side">
         <div id="overview"><canvas id="mini"></canvas><span>Flight overview</span></div>
         <h2>Goal Agent · SITL</h2>
-        <button class="outline full" id="visionToggle" disabled>Use Pi camera in SITL</button>
-        <canvas width="294" height="168" style="width:100%" id="visionFeed" hidden></canvas>
-        <small id="visionStatus" role="status">Optional · relative foreground only. Simulated placement.</small>
+        {% include "camera_controls.html" %}
         <label style="display:block;margin-top:12px" for="goalText">Virtual hangars · coordinates in simulator meters</label>
         <input id="goalText" maxlength="500" style="width:100%;padding:9px;margin:8px 0" value="fly to (20, 4) at 4 m then return home and land">
         <button id="runGoal" class="primary full" disabled>Run goal in SITL</button>

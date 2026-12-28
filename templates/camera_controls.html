@@ -1,0 +1,17 @@
+        <button class="outline full" id="visionToggle" disabled>Use Pi camera in SITL</button>
+        <canvas width="294" height="168" style="width:100%" id="visionFeed" hidden></canvas>
+        <small id="visionStatus" role="status">Optional · relative foreground only. Simulated placement.</small>
+        <details {% if offline %}open{% endif %} id="rangePanel" style="margin-top:12px">
+          <summary>Camera bench · range &amp; accuracy</summary>
+          <p>Center one solid magenta square facing the lens. Use the same square throughout. Measure from the lens in meters.</p>
+          <input type="number" min="0.01" step="any" id="knownMeters" placeholder="Measured distance (m)" aria-label="Measured distance in meters">
+          <button class="outline full" id="sampleRange" disabled>Record near</button>
+          <button class="outline full" id="resetRange">Reset calibration</button>
+          <p id="calStatus" role="status">No calibration</p>
+          <p id="rangeValue">Target range unavailable</p>
+          <label for="truth">Label the next frames</label>
+          <select id="truth"><option value="">Unlabeled</option><option value="clear">Center clear</option><option value="blocked">Center blocked</option></select>
+          <p id="benchMetrics">No frames</p>
+          <button id="clearMetrics" class="outline full">Reset measurements</button>
+          <button id="exportBench" class="outline full" disabled>Save report · no images</button>
+        </details>

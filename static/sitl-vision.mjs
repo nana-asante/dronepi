@@ -2,6 +2,7 @@
 // Compare the middle corridor to the background at similar image heights.
 export function foreground(depth, w, h) {
   if (depth.length !== w * h) throw Error("Unexpected depth shape");
+  let columns = 0;
   const corridor = [],
     all = [];
   for (let y = Math.floor(0.22 * h); y < 0.69 * h; y += 2) {
@@ -15,6 +16,7 @@ export function foreground(depth, w, h) {
       if (u > 0.35 && u < 0.65) center.push(d);
       else if (u < 0.25 || u > 0.75) sides.push(d);
     }
+    columns = center.length;
     sides.sort((a, b) => a - b);
     const background = sides[Math.floor(sides.length * 0.3)];
     for (const d of center) corridor.push(d - background);
@@ -25,7 +27,22 @@ export function foreground(depth, w, h) {
   if (!(span > 1e-6)) throw Error("No depth contrast");
   const threshold = 0.35 * span;
   const score = corridor.filter((v) => v > threshold).length / corridor.length;
-  return { score, detected: score >= 0.38 };
+  // A narrow upright object can occupy too little of the complete corridor.
+  // Require a contiguous band of consistently nearer columns across many rows.
+  let run = 0,
+    longest = 0;
+  const rows = corridor.length / columns;
+  for (let x = 0; x < columns; x++) {
+    let hits = 0;
+    for (let y = 0; y < rows; y++)
+      if (corridor[y * columns + x] > threshold) hits++;
+    run = hits >= rows * 0.65 ? run + 1 : 0;
+    longest = Math.max(longest, run);
+  }
+  return {
+    score,
+    detected: score >= 0.38 || longest >= Math.max(2, Math.ceil(columns * 0.1)),
+  };
 }
 
 // Require consecutive independent frames. Latch one event until the view clears.

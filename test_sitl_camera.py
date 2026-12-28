@@ -90,3 +90,15 @@ class CameraTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+
+class OfflineCameraTests(unittest.TestCase):
+    def test_offline_bench_does_not_register_flight_controls(self):
+        from sitl_flight import bench_app
+        client = bench_app().test_client()
+        page = client.get("/")
+        self.assertIn(b"FarmDrone camera bench", page.data)
+        self.assertNotIn(b"runGoal", page.data)
+        for path in ("/flight", "/api/bench", "/terrain", "/aerial"):
+            self.assertEqual(client.get(path).status_code, 404)
+        self.assertEqual(client.get("/sitl-camera").status_code, 403)

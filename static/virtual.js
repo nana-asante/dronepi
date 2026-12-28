@@ -30,6 +30,7 @@ let planner,
   follow,
   receivedAt = 0;
 let route = [];
+let benchPanel;
 let cameraGate,
   cameraWorker,
   cameraFailed = false;
@@ -38,12 +39,16 @@ const visionButton = $("#visionToggle"),
   visionStatus = $("#visionStatus");
 feed.style.cssText =
   "position:static;width:100%;height:auto;pointer-events:none";
-import("./sitl-vision.mjs").then((module) => {
-  cameraGate = module.cameraGate;
-  visionButton.disabled = false;
-});
+Promise.all([import("./sitl-vision.mjs"), import("./camera-bench.mjs")]).then(
+  ([module, bench]) => {
+    benchPanel = bench.mountBench();
+    cameraGate = module.cameraGate;
+    visionButton.disabled = false;
+  },
+);
 let gate = null;
 function stopCamera(message) {
+  benchPanel?.stop();
   cameraWorker?.terminate();
   cameraWorker = null;
   gate = null;
@@ -63,6 +68,7 @@ visionButton.onclick = () => {
   if (follow) return;
   if (gate) return stopCamera("Camera off · simulation only");
   gate = cameraGate();
+  benchPanel.start();
   visionButton.textContent = "Stop Pi camera";
   visionStatus.textContent = "Loading local depth model…";
   const worker = (cameraWorker = new Worker("/static/sitl-vision-worker.mjs", {
@@ -79,6 +85,7 @@ visionButton.onclick = () => {
     if (data.error) return visionFault(data.error);
     const at = data.at - performance.timeOrigin;
     gate.push(data.detected, at);
+    benchPanel.frame(data, at);
     feed.hidden = false;
     const ctx = feed.getContext("2d");
     ctx.drawImage(data.image, 0, 0, 294, 168);
