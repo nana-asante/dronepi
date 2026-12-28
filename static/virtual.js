@@ -30,6 +30,37 @@ let planner,
   follow,
   receivedAt = 0;
 let route = [];
+let boxes = [],
+  mapToLocal,
+  leg,
+  noticeUntil = 0;
+function addBlock(x, z) {
+  if (
+    !follow ||
+    !info?.xyz ||
+    info.phase !== "Manual" ||
+    !leg ||
+    leg.kind === "land"
+  )
+    return;
+  if (boxes.length >= 12 || Math.hypot(x - info.xyz[0], z - info.xyz[1]) < 5) {
+    noticeUntil = performance.now() + 1800;
+    $("#obstacleStatus").textContent =
+      "Place obstacles 5 m away or farther · maximum 12";
+    return;
+  }
+  boxes.push([x + planner.launch.x, z + planner.launch.z, 1.5, 1.5, 25]);
+}
+$("#map").onclick = (event) => {
+  if (mapToLocal) addBlock(...mapToLocal(event.offsetX, event.offsetY));
+};
+$("#blockLeg").onclick = () => {
+  if (leg && info?.xyz)
+    addBlock((leg.x + info.xyz[0]) / 2, (leg.z + info.xyz[1]) / 2);
+};
+$("#clearBlocks").onclick = () => {
+  boxes = [];
+};
 const goalState = $("#goalState");
 import("./sitl-goal.mjs")
   .then((module) => {
@@ -41,6 +72,9 @@ import("./sitl-goal.mjs")
 
 function stopGoal(message) {
   follow = null;
+  route = [];
+  leg = null;
+  $("#obstacleTools").hidden = true;
   goalState.textContent = message;
   $("#stopGoal").hidden = true;
 }
@@ -55,11 +89,15 @@ $("#runGoal").onclick = () => {
   )
     return;
   try {
+    boxes = [];
+    leg = null;
+    noticeUntil = 0;
     route = planner.compileGoal($("#goalText").value, info.yaw);
     follow = planner.followGoal(route, performance.now());
     clearInput();
     action = "takeoff";
     $("#stopGoal").hidden = false;
+    $("#obstacleTools").hidden = false;
     goalState.textContent = "Starting goal";
   } catch (error) {
     route = [];
@@ -323,10 +361,26 @@ function paint(canvas, isMini, timeMs) {
         sy(cz - planner.launch.z),
       );
     });
+    mapToLocal = (u, v) => [
+      (u - width / 2) / pxPerMeter + center[0],
+      (v - height / 2) / pxPerMeter + center[1],
+    ];
+    ctx.fillStyle = "#f3544d99";
+    ctx.strokeStyle = "#ffb5a8";
+    for (const [cx, cz, w, d] of boxes) {
+      const rect = [
+        sx(cx - planner.launch.x - w),
+        sy(cz - planner.launch.z - d),
+        2 * w * pxPerMeter,
+        2 * d * pxPerMeter,
+      ];
+      ctx.fillRect(...rect);
+      ctx.strokeRect(...rect);
+    }
     ctx.strokeStyle = "#65f9da";
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
-    ctx.moveTo(sx(0), sy(0));
+    ctx.moveTo(sx(x), sy(y));
     for (const pt of route) ctx.lineTo(sx(pt.x), sy(pt.z));
     ctx.stroke();
     ctx.restore();
@@ -421,6 +475,7 @@ $("#out").onclick = () => (zoomLevel = Math.max(0.1, zoomLevel / 1.5));
 for (const name of ["demo", "takeoff", "land", "hold"]) {
   $("#" + name).onclick = () => {
     clearInput();
+    if (!follow && (name === "demo" || name === "takeoff")) boxes = [];
     action = name;
   };
 }
@@ -465,7 +520,25 @@ setInterval(() => {
       if ((action && action !== "takeoff") || sticks.some(Boolean)) {
         stopGoal("Goal cancelled · operator control");
       } else {
-        const result = follow(info, performance.now());
+        const result = follow(info, performance.now(), boxes);
+        route = result.remaining;
+        leg = route[0];
+        $("#blockLeg").disabled =
+          !leg ||
+          info.phase !== "Manual" ||
+          Math.hypot(leg.x - info.xyz[0], leg.z - info.xyz[1]) < 10;
+        if (performance.now() >= noticeUntil) {
+          const count = boxes.length;
+          $("#obstacleStatus").textContent = count
+            ? count +
+              " obstacle" +
+              (count === 1 ? "" : "s") +
+              " · " +
+              result.detours +
+              " detour" +
+              (result.detours === 1 ? "" : "s")
+            : "Click the map to add a virtual obstacle.";
+        }
         goalState.textContent = result.label;
         if (result.done) stopGoal(result.label);
         if (result.action) action = result.action;

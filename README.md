@@ -155,8 +155,23 @@ Open **http://127.0.0.1:18745/** in one foreground tab. Wait for **Ready**, then
 
 - Coordinates use the FPV scene, with launch at (0, 4), east along positive X and south along positive Z. The SITL map shows offsets from launch. The dashed line is the plan. The moving trace comes from ArduCopter telemetry.
 - The adapter uses the shared Goal Agent to plan around four virtual hangars. It converts each step to a fixed endpoint, then checks measured position, speed, altitude and heading before advancing. Landing completion requires reported disarm near the planned endpoint. A goal without landing ends in simulated Loiter.
-- This sandbox uses a single takeoff and a minimum 2 m airborne endpoint. It does not import rendered trees, infer obstacles from imagery or dynamically rebuild the route. The map background is illustrative. Missing imagery falls back to a grid.
+- This sandbox uses a single takeoff and a minimum 2 m airborne endpoint. It does not import rendered trees or infer obstacles from imagery. The map background is illustrative. Missing imagery falls back to a grid.
 - To repeat the browser checks, close other SITL tabs, keep the server running and run `node test_sitl.cjs` with Chrome and playwright-core available. Supply quoted mission strings for additional flights. Run `node test_sitl.cjs --interrupt` for blocked destinations, cancellation and manual takeover. The test uses the isolated local simulator only.
+
+### Dynamic obstacles in SITL
+
+Start `fly to (20, 4) at 4 m then return home and land`. During horizontal flight, choose **Block current leg** to place a red 3 m square midway to the active waypoint. The button requires at least 10 m remaining. You can also click the map at least 5 m from the simulated aircraft. Up to 12 virtual obstacles persist for the run. **Clear obstacles** removes them together. The amber hangars remain fixed.
+
+The agent checks the measured position to the active waypoint on each control update. A blocked leg pauses for braking. After the simulator slows, the planner computes a lateral A* bypass from that position and retains the original destination and later steps. Map edits invalidate provisional waypoints. The dashed line shows the remaining plan, which can change again when a later leg becomes active. An unreachable destination or exhausted eight-detour budget cancels the goal and leaves the simulator holding for manual control. Use **Land here** to finish.
+
+With the SITL server running and no other control tab open, run these separately.
+
+```sh
+node test_sitl_dynamic.cjs
+node test_sitl_dynamic.cjs --blocked
+```
+
+The first test samples the simulated track around an obstacle on both legs and checks destination arrival, return and disarm. The second clears a blockage during braking, then blocks the endpoint and checks the hold and manual landing. The boxes exist only in the planner and map. They are not physical collision objects inside ArduCopter, sensor detections or predictions of moving obstacles.
 
 ### Goal Agent validation and flight limitations
 

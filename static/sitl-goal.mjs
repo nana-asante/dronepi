@@ -1,5 +1,10 @@
 // Only the local virtual flight page loads this adapter. It has no transport of its own.
-import { resolveGoalCommand, isPoseSafe } from "./fpv/agent.mjs";
+import {
+  resolveGoalCommand,
+  isPoseSafe,
+  planLeg,
+  segmentIsClear,
+} from "./fpv/agent.mjs";
 import { onPad, predict } from "./fpv/dynamics.mjs";
 import { launch } from "./fpv/navigation.mjs";
 import { parse } from "./fpv/pilot.mjs";
@@ -39,13 +44,43 @@ export function compileGoal(text, yaw) {
   });
 }
 
-export function followGoal(plan, start) {
+// Dynamic obstacles are sandbox boxes in FPV scene coordinates. Keep the
+// original mission immutable and replace only the active detour on each edit.
+const MAX_DETOURS = 8;
+const clearance = 1.0;
+function lateralPath(x, z, h, target, boxes) {
+  const floor = Math.min(h, target.alt);
+  // No height changes to bypass a new hazard. Project intersecting obstacles
+  // through the ceiling so the shared planner can only choose a lateral route.
+  const walls = [...hangars, ...boxes]
+    .filter((b) => floor < b[4] + 0.9)
+    .map(([cx, cz, w, d]) => [cx, cz, w + 0.65, d + 0.65, 25]);
+  const start = { x: x + launch.x, z: z + launch.z, alt: 3 };
+  const end = { x: target.x + launch.x, z: target.z + launch.z, alt: 3 };
+  const legs = planLeg(start, end, walls);
+  return legs.slice(0, -1).map(([, wx, wz]) => ({
+    kind: "detour",
+    x: wx - launch.x,
+    z: wz - launch.z,
+    alt: target.alt,
+    yaw: target.yaw,
+    wait: 0,
+  }));
+}
+
+export function followGoal(mission, start) {
+  const plan = mission.slice();
+  let braking = false,
+    quietSince = null,
+    detours = 0;
+  let lastMap = "[]";
+
   let index = 0,
     since = start,
     settled = null,
     airborne = false,
     landing = false;
-  return (s, now) => {
+  const tick = (s, now, boxes) => {
     if (
       !s?.online ||
       !s.fresh ||
@@ -56,7 +91,16 @@ export function followGoal(plan, start) {
       ![...s.xyz, ...s.velocity, s.yaw].every(Number.isFinite)
     )
       throw Error("Telemetry unavailable");
-    const target = plan[index];
+    let target = plan[index];
+    const revision = JSON.stringify(boxes);
+    if (revision !== lastMap) {
+      lastMap = revision;
+      // A changed map invalidates provisional nodes, never mission endpoints.
+      while (plan[index]?.kind === "detour") plan.splice(index, 1);
+      target = plan[index];
+      quietSince = null;
+    }
+
     const [x, z, h] = s.xyz;
     const [vx, vz, vh] = s.velocity;
     const dx = target.x - x,
@@ -91,6 +135,48 @@ export function followGoal(plan, start) {
     airborne = true;
     if (!isPoseSafe(x + launch.x, z + launch.z, h, hangars, 0.25))
       throw Error("Virtual boundary reached");
+    // After a diversion the aircraft may be on the other side of a hangar.
+    // Clearing a temporary box must not create a shortcut through that hangar.
+    const blocked = !segmentIsClear(
+      x + launch.x,
+      z + launch.z,
+      target.x + launch.x,
+      target.z + launch.z,
+      Math.min(h, target.alt),
+      detours ? [...hangars, ...boxes] : boxes,
+      clearance,
+    );
+    if (blocked || braking) {
+      settled = null;
+      braking = true;
+      if (Math.hypot(vx, vz) > 0.22) quietSince = null;
+      else quietSince ??= now;
+      if (quietSince === null || now - quietSince < 400)
+        return { label: "Braking · obstacle on route" };
+      if (blocked) {
+        if (detours >= MAX_DETOURS)
+          return {
+            done: true,
+            action: "hold",
+            label: "Stopped · detour limit · holding",
+          };
+        try {
+          const bypass = lateralPath(x, z, h, target, boxes);
+          if (!bypass.length) throw Error("No lateral detour");
+          plan.splice(index, 0, ...bypass);
+          detours++;
+        } catch (error) {
+          return {
+            done: true,
+            action: "hold",
+            label: "Stopped · holding · " + error.message,
+          };
+        }
+      }
+      braking = false;
+      quietSince = null;
+      return { label: blocked ? "Replanned · lateral bypass" : "Route clear" };
+    }
     if (target.kind === "land") {
       if (dist > 1) throw Error("Landing point missed");
       landing = true;
@@ -133,5 +219,9 @@ export function followGoal(plan, start) {
           : clamp(yawError * 0.012 + Math.sign(yawError) * 0.07, 0.48),
       ],
     };
+  };
+  return (s, now, boxes = []) => {
+    const result = tick(s, now, boxes);
+    return { ...result, remaining: plan.slice(index), detours };
   };
 }

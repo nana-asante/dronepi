@@ -200,9 +200,14 @@
         <div id="overview"><canvas id="mini"></canvas><span>Flight overview</span></div>
         <h2>Goal Agent · SITL</h2>
         <label for="goalText">Virtual hangars · coordinates in simulator meters</label>
-        <input id="goalText" maxlength="500" style="width:100%;padding:9px;margin:8px 0" value="fly to (4, 0) at 3 m then return home and land">
+        <input id="goalText" maxlength="500" style="width:100%;padding:9px;margin:8px 0" value="fly to (20, 4) at 4 m then return home and land">
         <button id="runGoal" class="primary full" disabled>Run goal in SITL</button>
         <button id="stopGoal" class="outline full" hidden>Stop goal and land</button>
+        <section id="obstacleTools" hidden>
+          <button class="outline full" id="blockLeg" disabled>Block current leg</button>
+          <button class="outline full" id="clearBlocks">Clear obstacles</button>
+          <small id="obstacleStatus">Click the map to add a virtual obstacle.</small>
+        </section>
         <p id="goalState" role="status">Waiting for SITL</p>
         <p id="help">Waiting for the virtual GPS and position estimate.</p>
         <button class="primary full" id="demo" disabled>Fly a demo circuit</button>
