@@ -15,7 +15,7 @@ const CHROME_LAUNCH_OPTIONS = {
 
 /** Builds small DOM and wait helpers bound to the Playwright page under test. */
 function createPageHelpers(page) {
-  const box = page.locator("footer input");
+  const box = page.locator("footer:not(#bench) input");
   const key = (k) => page.keyboard.press(k);
   const event = () => page.innerText("#event");
   const label = () => page.innerText("#go");
@@ -66,9 +66,20 @@ async function verifyGroundAndResetFlows(page, helpers) {
   await key("ArrowUp");
   await waitForGround();
 
+  // Verify Goal agent automatically plans takeoff + visit without requiring an LLM.
+  await box.fill("visit hangar 1 then return home and land");
+  await key("Enter");
+  assert.equal(await label(), "Run in sim");
+  assert.match(await info(), /Take off to 3 m/);
+  await key("Escape");
+  await waitForGround();
+
+  // Switch to Strict steps to verify explicit grounded rejection still triggers cleanly.
+  await page.selectOption("#agent", "strict");
   await box.fill("forward 5m");
   await key("Enter");
   assert.match(await info(), /Grounded/);
+  await page.selectOption("#agent", "goal");
 
   await page.click("#ground");
   assert.equal(await label(), "Run in sim");

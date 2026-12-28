@@ -6,7 +6,13 @@ import {
   FLIGHT_MODES,
   QUAD_X,
 } from "./static/fpv/bench.mjs";
-import { draft, overlay, report } from "./static/fpv/flight-preview.mjs";
+import {
+  createShadowSession,
+  draft,
+  localPreviewPath,
+  overlay,
+  report,
+} from "./static/fpv/flight-preview.mjs";
 
 /** Verify supported custom flight modes exposed to the Flight test selector. */
 test("flight mode list exposes disarmed bench modes", () => {
@@ -124,4 +130,54 @@ test("commands preview locally and are never treated as authorization to send", 
     ["w", 4.572],
   ]);
   await assert.rejects(draft("run plan", { altitude: 0 }, signal));
+});
+
+/** Verify Flight test Goal preview prerequisite resolution, far-GPS coordinates, and closed-loop shadow rehearsal stay strictly preview-only. */
+test("Flight test solves grounded goals locally and runs closed-loop shadow simulation without touching live drone", async () => {
+  const signal = new AbortController().signal;
+  const status = {
+    flight_controller: true,
+    armed: false,
+    gps: true,
+    heartbeat_age: 0.5,
+    telemetry: { heading: 0 },
+  };
+
+  // Grounded forward command auto-solves takeoff 3 m without Ollama when Goal preview is enabled.
+  const autoPlan = await draft("forward 6 meters", { altitude: 0 }, signal);
+  assert.equal(autoPlan.previous[0][0], "takeoff");
+  assert.equal(autoPlan.previous[1][0], "w");
+  assert.ok(autoPlan.notes.some((n) => n.includes("Auto-takeoff")));
+
+  // Strict preview preserves explicit grounded validation without calling an LLM.
+  await assert.rejects(draft("forward 6 meters", { altitude: 0, goalAgent: false }, signal), /Grounded/);
+
+  // Coordinate goal anchored far from origin rebases cleanly onto live GPS map fix.
+  const point = { x: 120, z: -80, yaw: 0 };
+  const coordDraft = await draft("fly to (130, -90) at 6m", { altitude: 0, ...point }, signal);
+  assert.deepEqual(coordDraft.target, { x: 130, z: -90, alt: 6 });
+
+  const gpsPlot = overlay(coordDraft.previous, point, status, 0, coordDraft.anchor);
+  assert.ok(gpsPlot.path);
+  assert.ok(Math.hypot(gpsPlot.path.at(-1).x - 130, gpsPlot.path.at(-1).z - -90) < 0.15);
+
+  // Indoor preview path still builds cleanly before GPS lock exists.
+  const indoorPath = localPreviewPath(autoPlan.previous, autoPlan.anchor, 0);
+  assert.ok(indoorPath && indoorPath.length >= 2);
+
+  // Closed-loop shadow session executes steps purely in memory without mutating external aircraft state.
+  const shadow = createShadowSession({
+    steps: coordDraft.previous,
+    startPoint: point,
+    target: coordDraft.target,
+    anchor: coordDraft.anchor,
+  });
+  let snap = shadow.snapshot();
+  for (let i = 0; i < 400 && snap.running; i++) {
+    snap = shadow.tick(0.05);
+  }
+  assert.equal(snap.running, false);
+  assert.ok(Math.hypot(snap.x - 130, snap.z - -90) < 0.35);
+  assert.ok(Math.abs(snap.alt - 6) < 0.25);
+  assert.match(snap.note, /Shadow complete/);
 });

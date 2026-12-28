@@ -378,7 +378,7 @@ function rewriteCasualSynonyms(normalized) {
     .replace(/\b(?:go |move |fly )?(\d+(?:\.\d+)? meters) lower\b/g, "descend $1");
 }
 
-/** Call the Mac cockpit's local Ollama translation endpoint and verify its proposed steps. */
+/** Call the cockpit's optional local Ollama translation endpoint and verify its proposed steps. */
 async function requestLocalInterpretation(normalized, altitude, prior, signal) {
   const response = await fetch("/api/simulation/interpret", {
     method: "POST",
@@ -396,7 +396,7 @@ async function requestLocalInterpretation(normalized, altitude, prior, signal) {
 
   if (!response.headers.get("content-type")?.includes("application/json")) {
     throw Error(
-      "Open the Mac cockpit for local AI. Direct commands are still available.",
+      "Local AI (Ollama) is offline. Direct commands and goal navigation remain available.",
     );
   }
 
@@ -543,6 +543,10 @@ export function parseFlight(text, altitude, last) {
 
   for (const part of parts) {
     const move = nudge(part, altitude, last);
+    // Let interpret() clarify vague distances before a compound plan uses a default nudge.
+    if (move && parts.length > 1 && VAGUE_AMOUNT_PATTERN.test(part)) {
+      throw Error("Specify the movement distance in the plan.");
+    }
     if (move && !move.step) throw Error(move.message);
     if (!move && parts.length === 1) return parse(text);
 

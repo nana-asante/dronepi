@@ -422,6 +422,8 @@ dialog:not([open]) {
   top: 9px;
   left: 9px;
   display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100% - 18px);
   gap: 5px;
 }
 #conditions select {
@@ -692,8 +694,14 @@ footer input[aria-invalid="true"] {
   margin: 6px 0 2px;
   overflow-wrap: anywhere;
 }
-#clearDraft {
+#flightDraft .draftActions {
   float: right;
+  display: flex;
+  gap: 6px;
+}
+#rehearseDraft[aria-pressed="true"] {
+  color: #22d3de;
+  border-color: currentColor;
 }
 #benchInfo {
   z-index: 2;

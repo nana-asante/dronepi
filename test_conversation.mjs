@@ -105,6 +105,14 @@ test("word fractions and turns normalize without turning distances into headings
   );
 });
 
+test("compound plans defer vague distances to dialogue while standalone nudges still work", () => {
+  assert.throws(
+    () => parseFlight("take off to two meters then head forward a bit", 0),
+    /distance/,
+  );
+  assert.deepEqual(parseFlight("forward a bit", 2), [["w", 0.5]]);
+});
+
 test("the answer to a distance question retains the other movements", async () => {
   const question = await interpret(
     "Lift off to two meters then head forward a bit",

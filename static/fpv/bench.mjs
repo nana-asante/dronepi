@@ -1,4 +1,10 @@
-import { draft, overlay, report } from "./flight-preview.mjs";
+import {
+  createShadowSession,
+  draft,
+  localPreviewPath,
+  overlay,
+  report,
+} from "./flight-preview.mjs";
 import { observe, observation } from "./vision.mjs";
 import { dialogue } from "./dialogue.js";
 
@@ -115,11 +121,15 @@ function buildBenchMarkup() {
   ${modeOptions}
   <option id="otherModeOption" value="" disabled hidden></option>
  </select>
- <input aria-label="Bench command" placeholder="Preview a route · Ask for status or watch camera" maxlength="1200">
+ <select id="benchAgent" aria-label="Preview mode" title="Goal preview solves takeoff and coordinate routes locally without AI; Strict checks explicit steps">
+  <option value="goal" selected>Goal preview</option>
+  <option value="strict">Strict preview</option>
+ </select>
+ <input aria-label="Bench command" placeholder="Preview a goal or route · Ask status · Watch camera" maxlength="1200">
  <button id="benchVoice" aria-pressed="false">Hands-free</button><button id="benchSend">Send</button>
  <button id="photo">Save frame</button>
  <button id="watch">Watch camera</button>
- <div id="flightDraft" hidden><button id="clearDraft">Clear</button><b>LOCAL PREVIEW · NOT SENT</b><p></p><small></small></div>
+ <div id="flightDraft" hidden><div class="draftActions"><button id="rehearseDraft" type="button" hidden>▶ Shadow loop</button><button id="clearDraft" type="button">Clear</button></div><b>LOCAL PREVIEW · NOT SENT</b><p></p><small></small></div>
  <div id="benchInfo" hidden><b>Bench only · 5% for 1 second</b>
  <p>Remove every propeller. Secure the frame and keep clear. The controller temporarily arms motor outputs and may suspend failsafes. Have a power disconnect ready.</p>
  <div class="motorX">
@@ -152,11 +162,13 @@ export function benchBar(readButton, note, currentPoint) {
   const input = find("input");
   const lock = find("#motorLock");
   const modeSelect = find("#modeSelect");
+  const agentSelect = find("#benchAgent");
   const otherModeOption = find("#otherModeOption");
   const info = find("#benchInfo");
   const photo = find("#photo");
   const mic = find("#benchVoice");
   const card = find("#flightDraft");
+  const rehearseBtn = find("#rehearseDraft");
   const watch = find("#watch");
   const motorButtons = [...bar.querySelectorAll(".motorBtn")];
   bar.insertBefore(readButton, photo);
@@ -169,6 +181,9 @@ export function benchBar(readButton, note, currentPoint) {
   let context = {};
   let controller = null;
   let route = null;
+  let shadowSession = null;
+  let shadowSnapshot = null;
+  let lastDraft = null;
   let watching = false;
   let watchTimer = null;
   let nextTestAt = 0;
@@ -177,13 +192,26 @@ export function benchBar(readButton, note, currentPoint) {
 
   const linkState = () => connection(status, (performance.now() - updated) / 1000);
 
+  /** Halt any active local shadow rehearsal without sending anything to the aircraft. */
+  function stopShadow() {
+    if (shadowSession) shadowSession.stop();
+    shadowSession = null;
+    shadowSnapshot = null;
+    rehearseBtn.textContent = "▶ Shadow loop";
+    rehearseBtn.setAttribute("aria-pressed", "false");
+  }
+
   /** Cancel any in-flight route interpretation request and hide the preview card. */
   function clearDraft() {
+    stopShadow();
     controller?.abort();
     controller = null;
     context = {};
+    lastDraft = null;
     route = null;
+    rehearseBtn.hidden = true;
     card.hidden = true;
+    card.querySelector("b").textContent = "LOCAL PREVIEW · NOT SENT";
   }
 
   /** Stop periodic camera frame descriptions and reset the watch button label. */
@@ -346,7 +374,7 @@ export function benchBar(readButton, note, currentPoint) {
     watch.disabled = !watching && photo.disabled;
     photo.textContent = capturing ? "Saving…" : "Save frame";
 
-    if (route && (!current.ready || !status.gps)) {
+    if (route && !status.gps && !lastDraft) {
       route = null;
       card.querySelector("small").textContent =
         "GPS or disarmed heartbeat lost. Preview again to re-anchor.";
@@ -385,32 +413,60 @@ export function benchBar(readButton, note, currentPoint) {
 
   /** Draft a local route preview and project it onto the GPS map without sending commands. */
   async function handlePreview(text, id) {
+    stopShadow();
     controller?.abort();
     const task = (controller = new AbortController());
     const point = currentPoint();
     const ageSeconds = () => (performance.now() - updated) / 1000;
     const altitude =
       status.armed === true && Number.isFinite(point?.alt) ? Math.max(0, point.alt) : 0;
+    const hasPoint = Number.isFinite(point?.x) && Number.isFinite(point?.z);
 
     route = null;
+    lastDraft = null;
+    rehearseBtn.hidden = true;
     card.hidden = false;
+    card.querySelector("b").textContent = "LOCAL PREVIEW · NOT SENT";
     card.querySelector("p").textContent = "Interpreting…";
     card.querySelector("small").textContent = "";
 
     try {
       const result = await draft(
         text,
-        { ...context, altitude },
+        {
+          ...context,
+          altitude,
+          x: hasPoint ? point.x : 0,
+          z: hasPoint ? point.z : 0,
+          yaw: Number.isFinite(point?.yaw) ? point.yaw : 0,
+          goalAgent: agentSelect.value === "goal",
+        },
         AbortSignal.any([task.signal, AbortSignal.timeout(PREVIEW_TIMEOUT_MS)]),
       );
       if (task.signal.aborted || session !== id) return;
 
       context = result;
-      const plot = result.previous ? overlay(result.previous, currentPoint(), status, ageSeconds()) : {};
-      route = plot.path;
+      lastDraft = result;
+      const plot = result.previous
+        ? overlay(result.previous, currentPoint(), status, ageSeconds(), result.anchor)
+        : {};
+      const fallbackPath =
+        !plot.path && result.previous
+          ? localPreviewPath(result.previous, result.anchor, point?.yaw ?? 0)
+          : null;
+
+      route = plot.path || fallbackPath;
+      rehearseBtn.hidden = !result.previous?.length;
+
+      const bannerNotes = result.notes?.length ? ` · ${result.notes.join(" + ")}` : "";
+      card.querySelector("b").textContent = `LOCAL PREVIEW${bannerNotes} · NOT SENT`;
       card.querySelector("p").textContent = result.summary;
-      card.querySelector("small").textContent = plot.reason || "";
-      return `Preview only. ${result.summary} ${plot.reason || ""}`;
+      card.querySelector("small").textContent = plot.path
+        ? plot.reason
+        : fallbackPath
+          ? `${plot.reason || "No GPS fix."} Relative local preview ready — click ▶ Shadow loop to rehearse.`
+          : plot.reason || "";
+      return `Preview only (not sent). ${result.summary} ${plot.reason || ""}`;
     } catch (error) {
       if (task.signal.aborted || session !== id) return;
       const answer = `No command sent. ${error.message}`;
@@ -419,6 +475,29 @@ export function benchBar(readButton, note, currentPoint) {
     } finally {
       if (controller === task) controller = null;
     }
+  }
+
+  /** Start or stop local closed-loop Shadow simulation of the active preview plan. */
+  function toggleShadowRehearsal() {
+    if (shadowSession?.snapshot().running) {
+      stopShadow();
+      return;
+    }
+    if (!lastDraft?.previous?.length) return;
+
+    const point = currentPoint();
+    const hasPoint = Number.isFinite(point?.x) && Number.isFinite(point?.z);
+    shadowSession = createShadowSession({
+      steps: lastDraft.previous,
+      startPoint: hasPoint ? point : { x: 0, z: 0, yaw: 0 },
+      target: lastDraft.target || null,
+      anchor: lastDraft.anchor || { x: 0, z: 0 },
+    });
+    shadowSnapshot = shadowSession.snapshot();
+    rehearseBtn.textContent = "■ Stop shadow";
+    rehearseBtn.setAttribute("aria-pressed", "true");
+    card.querySelector("small").textContent = shadowSnapshot.note;
+    note("Shadow loop running locally · Commands not sent to aircraft");
   }
 
   /** Inspect the latest live camera frame with local Mac vision AI. */
@@ -515,6 +594,16 @@ export function benchBar(readButton, note, currentPoint) {
   }
 
   find("#clearDraft").onclick = clearDraft;
+  rehearseBtn.onclick = toggleShadowRehearsal;
+  agentSelect.onchange = () => {
+    clearDraft();
+    note(
+      agentSelect.value === "goal"
+        ? "Goal preview · Auto-takeoff & coordinate routes locally (not sent)"
+        : "Strict preview · Explicit instruction validation only",
+    );
+    agentSelect.blur();
+  };
   watch.onclick = () => (watching ? stopWatching() : respond("watch camera"));
   modeSelect.onchange = submitModeChange;
   for (const button of motorButtons) {
@@ -557,6 +646,23 @@ export function benchBar(readButton, note, currentPoint) {
     },
     get route() {
       return route;
+    },
+    get shadow() {
+      return shadowSnapshot;
+    },
+    /** Advance local shadow rehearsal physics when active and report whether the map changed. */
+    tickShadow(dt) {
+      if (!shadowSession) return false;
+      const wasRunning = shadowSnapshot?.running;
+      if (!wasRunning) return false;
+
+      shadowSnapshot = shadowSession.tick(dt);
+      card.querySelector("small").textContent = shadowSnapshot.note;
+      if (!shadowSnapshot.running) {
+        rehearseBtn.textContent = "▶ Shadow loop";
+        rehearseBtn.setAttribute("aria-pressed", "false");
+      }
+      return true;
     },
     show(visible) {
       session++;

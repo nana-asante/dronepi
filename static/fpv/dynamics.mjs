@@ -76,7 +76,7 @@ export function onPad() {
 }
 
 /** Resolve one queued instruction tuple into a validated 3D world-frame target. */
-function buildStepGoal(state, [key, value, inspectX, inspectZ]) {
+function buildStepGoal(state, [key, value, inspectX, inspectZ, focusX, focusZ]) {
   if (!state.alt && !["takeoff", "hold"].includes(key)) {
     throw Error("Grounded · Start with “take off to 3 m”");
   }
@@ -90,7 +90,10 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ]) {
 
   let x = state.x + forwardDist * Math.sin(bearingRad) + rightDist * Math.cos(bearingRad);
   let z = state.z - forwardDist * Math.cos(bearingRad) + rightDist * Math.sin(bearingRad);
-  if (key === "inspect") {
+  if (key === "goto") {
+    x = value;
+    z = inspectX;
+  } else if (key === "inspect") {
     x = inspectX;
     z = inspectZ;
   } else if (key === "home") {
@@ -101,9 +104,11 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ]) {
   const alt =
     key === "land"
       ? 0
-      : ["takeoff", "above", "below", "altitude"].includes(key)
-        ? value
-        : state.alt + (key === "r" ? value : key === "f" ? -value : 0);
+      : key === "goto"
+        ? inspectZ
+        : ["takeoff", "above", "below", "altitude"].includes(key)
+          ? value
+          : state.alt + (key === "r" ? value : key === "f" ? -value : 0);
 
   if (key === "above" && value < state.alt) {
     throw Error("Already above this height. Use descend to instead.");
@@ -115,10 +120,21 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ]) {
     throw Error(`Target outside ±${horizontalLimit} m or 0–${altitudeLimit} m altitude`);
   }
 
-  const yaw =
+  let yaw =
     key === "heading"
       ? state.angle + (((value - state.yaw + 540) % 360) - 180)
       : state.angle + (key === "q" ? -value : key === "e" ? value : 0);
+
+  // Face optional landmark focus or forward flight track during 3D waypoint transit.
+  if (key === "goto") {
+    if (Number.isFinite(focusX) && Number.isFinite(focusZ)) {
+      const aimBearing = Math.atan2(focusX - x, z - focusZ) / DEG_TO_RAD;
+      yaw = state.angle + (((aimBearing - state.yaw + 540) % 360) - 180);
+    } else if (Math.hypot(x - state.x, z - state.z) > 0.4) {
+      const travelBearing = Math.atan2(x - state.x, state.z - z) / DEG_TO_RAD;
+      yaw = state.angle + (((travelBearing - state.yaw + 540) % 360) - 180);
+    }
+  }
 
   return {
     x,

@@ -20,6 +20,7 @@ const SQUARE_TURN_DEGREES = 90;
 // A closed grammar: each clause must match in full before the plan can run.
 export const labels = {
   inspect: "Inspect perimeter",
+  goto: "Navigate to",
   w: "Forward",
   s: "Back",
   a: "Strafe left",
@@ -39,9 +40,12 @@ export const labels = {
 };
 
 /** Format one parsed maneuver tuple into a human-readable cockpit label. */
-export function describe([key, amount]) {
+export function describe([key, amount, zCoord, altCoord]) {
   if (key === "inspect") {
     return amount ? "Side " + amount + " of 4" : "Approach perimeter";
+  }
+  if (key === "goto") {
+    return `Navigate (${Number(amount).toFixed(1)}, ${Number(zCoord).toFixed(1)}) at ${Number(altCoord).toFixed(1)} m`;
   }
   if (key === "heading") return labels[key] + " " + amount + "°";
 

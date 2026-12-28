@@ -8,7 +8,7 @@ const STICKY_PANEL_KINDS = new Set(["preview", "error", "thinking", "clarify"]);
 const TRANSIENT_PANEL_KINDS = new Set(["hint", "draft"]);
 
 /** Wire live command hint/draft feedback, multi-line paste normalization, and Up/Down history. */
-export function typing(input, { onEdit, onFocus, submit, grounded, question }) {
+export function typing(input, { onEdit, onFocus, submit, grounded, question, previewPlan }) {
   const panel = document.createElement("div");
   panel.id = "interpretation";
   panel.hidden = true;
@@ -68,7 +68,7 @@ export function typing(input, { onEdit, onFocus, submit, grounded, question }) {
     }
 
     try {
-      const plan = parse(input.value);
+      const plan = previewPlan ? previewPlan(input.value) : parse(input.value);
       const heading =
         plan.length > AUTO_EXECUTE_MAX_STEPS ? "Enter to preview" : "Enter to fly";
       show("draft", heading, plan.map(describe).join(" → "));

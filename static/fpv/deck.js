@@ -32,6 +32,11 @@ import { parse, labels } from "./pilot.mjs";
 import { benchBar } from "./bench.mjs";
 import { dialogue } from "./dialogue.js";
 import { launch } from "./navigation.mjs";
+import {
+  createSupervisor,
+  resolveGoalCommand,
+  solvePlanPrerequisites,
+} from "./agent.mjs";
 
 const READY_ON_PAD =
   "On pad · Motors off · Select Take off or type “take off to 3 m”";
@@ -113,6 +118,9 @@ let battMonitor = null;
 let lastStatusText = "";
 let lastNudge;
 let cruise;
+let pendingGoalTarget = null;
+const supervisor = createSupervisor();
+const isGoalAgent = () => $("#agent")?.value === "goal";
 let reading = false;
 
 const replay = recorder({ map, save, clock: formatClock, obstacles, getPage: () => page });
@@ -177,6 +185,8 @@ function resetConversation() {
 function cancel() {
   cruise = null;
   lastNudge = undefined;
+  supervisor.reset();
+  pendingGoalTarget = null;
   abortInterpretation();
   approvedText = "";
   editor.clear();
@@ -425,6 +435,8 @@ function executePreview(message) {
   question = "";
   reviewRequested = false;
   pendingSteps = preview;
+  supervisor.begin(isGoalAgent() ? pendingGoalTarget : null);
+  pendingGoalTarget = null;
   forecast = preview = null;
   editor.clear();
   editor.remember(approvedText);
@@ -438,7 +450,7 @@ function executePreview(message) {
 async function resolveVisionOrInspection(text, original, mission) {
   const controller = (interpretation = new AbortController());
   const visible = visibleBuildings();
-  editor.show("thinking", "Vision", "Checking the FPV frame on this Mac…");
+  editor.show("thinking", "Vision", "Checking the FPV frame locally…");
   setText("go", "Looking…");
 
   let seen;
@@ -468,6 +480,23 @@ async function resolveVisionOrInspection(text, original, mission) {
     return { reply: seen.description };
   }
 
+  if (isGoalAgent()) {
+    const goalPlan = resolveGoalCommand(text, aircraft, obstacles, visible);
+    if (goalPlan) {
+      return {
+        steps: goalPlan.steps,
+        notes: goalPlan.notes,
+        target: goalPlan.target,
+        visualLabel:
+          seen && visible.some((item) => item.side === seen.building)
+            ? "Vision + Goal agent"
+            : goalPlan.notes.length
+              ? `Goal agent · ${goalPlan.notes.join(" + ")}`
+              : "Goal agent",
+      };
+    }
+  }
+
   return {
     steps: perimeter(aircraft, visible, mission, seen?.building),
     visualLabel:
@@ -484,7 +513,7 @@ async function requestModelInterpretation(text, original, reviewing) {
   editor.show(
     "thinking",
     "Local AI",
-    "Interpreting on this Mac · Edit or press Esc to cancel",
+    "Interpreting locally · Edit or press Esc to cancel",
   );
   setText("event", "Waiting for a local interpretation · Simulation paused");
 
@@ -601,43 +630,88 @@ async function runSimulationCommand() {
 
   cancel();
   try {
+    const goalAgent = isGoalAgent();
     const mission = inspection(text);
     let steps;
     let visualLabel;
     let assisted = false;
+    let agentNotes = [];
+    let resolvedTarget = null;
 
-    if (mission || observation.test(text)) {
+    if (mission && goalAgent && !visibleBuildings().length) {
+      const outcome = resolveGoalCommand(text, aircraft, obstacles, []);
+      if (outcome) {
+        steps = outcome.steps;
+        agentNotes = outcome.notes;
+        resolvedTarget = outcome.target;
+        visualLabel = agentNotes.length
+          ? `Goal agent · ${agentNotes.join(" + ")}`
+          : "Goal agent";
+      }
+    }
+
+    if (!steps && (mission || observation.test(text))) {
       const outcome = await resolveVisionOrInspection(text, original, mission);
       if (outcome.aborted) return;
       if (outcome.reply !== undefined) return outcome.reply;
       steps = outcome.steps;
+      agentNotes = outcome.notes || [];
+      resolvedTarget = outcome.target || null;
       visualLabel = outcome.visualLabel;
     }
 
     if (move && !move.step) throw Error(move.message);
 
     try {
-      steps ??= move
-        ? [move.step]
-        : question || preview
-          ? parse(text)
-          : parseFlight(text, aircraft.alt);
+      if (!steps) {
+        if (move) {
+          steps = [move.step];
+        } else if (goalAgent && !question) {
+          const directParser = preview
+            ? parse
+            : (cmd) => parseFlight(cmd, aircraft.alt);
+          const resolved = resolveGoalCommand(
+            text,
+            aircraft,
+            obstacles,
+            visibleBuildings(),
+            directParser,
+          );
+          steps = resolved.steps;
+          agentNotes = resolved.notes;
+          resolvedTarget = resolved.target;
+        } else {
+          steps =
+            question || preview
+              ? parse(text)
+              : parseFlight(text, aircraft.alt);
+        }
+      }
     } catch (parseError) {
       const hardSyntaxError =
         !text.trim() ||
         text.length > 1200 ||
-        /at most|exceeds|unsupported|after the separator/i.test(parseError.message) ||
+        /at most|exceeds|unsupported|after the separator|already landed|outside ±|destination is obstructed/i.test(
+          parseError.message,
+        ) ||
         /\b(?:arm|disarm|motors?)\b/i.test(text);
       if (hardSyntaxError) throw parseError;
 
       const ai = await requestModelInterpretation(text, original, reviewing);
       if (ai.aborted || ai.clarified) return;
-      steps = ai.steps;
+      if (goalAgent) {
+        const solved = solvePlanPrerequisites(ai.steps, aircraft, obstacles);
+        steps = solved.steps;
+        agentNotes = solved.notes;
+      } else {
+        steps = ai.steps;
+      }
       assisted = ai.assisted;
     }
 
     forecast = predict(aircraft, steps, obstacles, { wind: parseFloat($("#wind").value) });
     preview = steps;
+    pendingGoalTarget = resolvedTarget;
     approvedText = original;
 
     const summary =
@@ -648,11 +722,26 @@ async function runSimulationCommand() {
     unit = "";
     reviewRequested = Boolean(reviewing);
 
-    if (steps.length <= 2 && !reviewing) return executePreview(move?.message);
+    if (steps.length <= 2 && !reviewing) {
+      const statusReply = executePreview(move?.message);
+      if (agentNotes.length) {
+        note(`Running · ${agentNotes.join(" + ")} · ${planText(pendingSteps)}`);
+      }
+      return statusReply;
+    }
 
+    const badge =
+      visualLabel ||
+      (assisted
+        ? agentNotes.length
+          ? `Local AI + Goal agent · ${agentNotes.join(" + ")}`
+          : "Local AI · Review"
+        : agentNotes.length
+          ? `Goal agent · ${agentNotes.join(" + ")}`
+          : "Ready");
     context = `Draft: ${detail}`;
     question = "";
-    editor.show("preview", `${visualLabel || (assisted ? "Local AI · Review" : "Ready")} · ${summary}`, detail);
+    editor.show("preview", `${badge} · ${summary}`, detail);
     note("Review · Enter or say “run plan” · Esc cancels");
     setText("go", "Run in sim");
   } catch (error) {
@@ -733,16 +822,26 @@ async function handleVoiceReply(text) {
   return $("#interpretation").dataset.kind === "clarify" ? question : $("#event").textContent;
 }
 
-/** Step simulation physics at substeps <= 1/physicsHz with cruise hazard guards. */
+/** Step simulation physics at substeps <= 1/physicsHz with closed-loop agent supervision. */
 function stepSimulation(dt) {
   if (preview || interpretation) return;
 
+  const goalAgent = isGoalAgent();
   if (cruise && cruiseHazard(aircraft, obstacles)) {
-    stop();
-    const hazardWarning = "Holding short of an obstacle or boundary.";
-    note(hazardWarning);
-    chat.say(hazardWarning);
-    return;
+    const insideCorridor = Math.max(Math.abs(aircraft.x), Math.abs(aircraft.z)) < 47;
+    if (goalAgent && insideCorridor && !cruise.has("f") && aircraft.alt < 17) {
+      cruise.add("r");
+      note("Loop · Climbing clear of obstacle");
+    } else {
+      stop();
+      const hazardWarning = "Holding short of an obstacle or boundary.";
+      note(hazardWarning);
+      chat.say(hazardWarning);
+      return;
+    }
+  } else if (goalAgent && cruise?.has("r") && (cruise.has("w") || cruise.has("s") || cruise.has("a") || cruise.has("d"))) {
+    // Release temporary cruise climb assist once lookahead obstacle clears.
+    cruise.delete("r");
   }
 
   try {
@@ -751,6 +850,11 @@ function stepSimulation(dt) {
       cruise: Boolean(cruise),
       wind: parseFloat($("#wind").value),
     };
+
+    if (goalAgent && pendingSteps.length) {
+      const loopUpdate = supervisor.tick(aircraft, pendingSteps, obstacles, dt);
+      if (loopUpdate) note(loopUpdate);
+    }
 
     while (dt > 1e-9) {
       const h = Math.min(dt, 1 / physicsHz);
@@ -762,6 +866,14 @@ function stepSimulation(dt) {
 
       if (physics(aircraft, h, cruise || keys, pendingSteps, obstacles, settings)) {
         lastSampleMs = 0;
+        if (!pendingSteps.length && goalAgent) {
+          const trimNote = supervisor.verifyCompletion(aircraft, pendingSteps);
+          if (trimNote) {
+            note(trimNote);
+            dt -= h;
+            continue;
+          }
+        }
         if (!pendingSteps.length && !lastNudge) {
           chat.say(aircraft.alt ? "Done. Holding here." : "Landed. Motors off.");
         }
@@ -774,6 +886,15 @@ function stepSimulation(dt) {
       dt -= h;
     }
   } catch (error) {
+    if (goalAgent && pendingSteps.length && /Obstacle/.test(error.message)) {
+      brake(aircraft);
+      const recovered = supervisor.recover(aircraft, pendingSteps, obstacles);
+      if (recovered) {
+        note(recovered);
+        chat.say("Avoiding obstacle and replanning.");
+        return;
+      }
+    }
     cancel();
     brake(aircraft);
     lastNudge = undefined;
@@ -1025,7 +1146,8 @@ function map(view) {
   ctx.fillRect(0, 0, width, height);
 
   const { dx, dz, local } = basemap(ctx, width, height, pxPerMeter, mapPoint, isVirtual, () => map(view));
-  if (mapPoint.x == null) {
+  const hasIndoorPreview = !view && !isVirtual && mapPoint.x == null && (controls.route || controls.shadow);
+  if (mapPoint.x == null && !hasIndoorPreview) {
     if (!view) setText("scale", "No fix");
     ctx.fillStyle = "#10161cee";
     ctx.fillRect(width / 2 - 90, height / 2 - 18, 180, 28);
@@ -1034,8 +1156,9 @@ function map(view) {
     return;
   }
 
-  const originX = width / 2 + dx - mapPoint.x * pxPerMeter;
-  const originY = height / 2 + dz - mapPoint.z * pxPerMeter;
+  const drawPoint = mapPoint.x != null ? mapPoint : { x: 0, z: 0, yaw: null };
+  const originX = width / 2 + dx - drawPoint.x * pxPerMeter;
+  const originY = height / 2 + dz - drawPoint.z * pxPerMeter;
 
   if (isVirtual && local) {
     ctx.save();
@@ -1111,8 +1234,8 @@ function map(view) {
       continue;
     }
     ctx[startGap || sample.time - prevTime > 1 ? "moveTo" : "lineTo"](
-      width / 2 + dx + (sample.x - mapPoint.x) * pxPerMeter,
-      height / 2 + dz + (sample.z - mapPoint.z) * pxPerMeter,
+      width / 2 + dx + (sample.x - drawPoint.x) * pxPerMeter,
+      height / 2 + dz + (sample.z - drawPoint.z) * pxPerMeter,
     );
     startGap = false;
     prevTime = sample.time;
@@ -1127,17 +1250,60 @@ function map(view) {
     ctx.beginPath();
     for (const waypoint of proposedPath) {
       ctx.lineTo(
-        width / 2 + dx + (waypoint.x - mapPoint.x) * pxPerMeter,
-        height / 2 + dz + (waypoint.z - mapPoint.z) * pxPerMeter,
+        width / 2 + dx + (waypoint.x - drawPoint.x) * pxPerMeter,
+        height / 2 + dz + (waypoint.z - drawPoint.z) * pxPerMeter,
       );
     }
     ctx.stroke();
     ctx.restore();
   }
 
+  const shadow = !view && !isVirtual ? controls.shadow : null;
+  if (shadow) {
+    ctx.save();
+    if (shadow.trail?.length > 1) {
+      ctx.strokeStyle = "#a855f7";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      shadow.trail.forEach((pt, idx) => {
+        const sx = width / 2 + dx + (pt.x - drawPoint.x) * pxPerMeter;
+        const sy = height / 2 + dz + (pt.z - drawPoint.z) * pxPerMeter;
+        idx === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
+      });
+      ctx.stroke();
+    }
+
+    const sx = width / 2 + dx + (shadow.x - drawPoint.x) * pxPerMeter;
+    const sy = height / 2 + dz + (shadow.z - drawPoint.z) * pxPerMeter;
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(((shadow.yaw || 0) * Math.PI) / 180);
+    ctx.strokeStyle = "#2efaff";
+    ctx.fillStyle = "#a855f7aa";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -11);
+    ctx.lineTo(7, 8);
+    ctx.lineTo(0, 5);
+    ctx.lineTo(-7, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "#67e8f9";
+    ctx.fillText(`SHADOW · ${shadow.alt.toFixed(1)} m`, sx + 12, sy - 6);
+    ctx.restore();
+  }
+
   ctx.fillStyle = "white";
   ctx.fillText("▲ N", 14, 22);
+  if (hasIndoorPreview) {
+    ctx.fillText("LOCAL PREVIEW (NO GPS FIX)", 14, 38);
+  }
   ctx.fillRect(width - (pxPerMeter * 10) / mapZoom - 12, height - 18, (pxPerMeter * 10) / mapZoom, 2);
+
+  if (mapPoint.x == null) return;
 
   ctx.translate(width / 2 + dx, height / 2 + dz);
   ctx.rotate(((mapPoint.yaw || 0) * Math.PI) / 180);
@@ -1253,8 +1419,11 @@ function save(name, contents) {
 /** Drive simulation stepping, 10 Hz HUD/chart sampling, and Three.js rendering per animation frame. */
 function animateFrame(now) {
   if (page !== "logs") {
-    if (sim && now > lastFrameMs) {
-      stepSimulation(Math.min(MAX_TICK_DT_SECONDS, (now - lastFrameMs) / 1000));
+    const dt = now > lastFrameMs ? Math.min(MAX_TICK_DT_SECONDS, (now - lastFrameMs) / 1000) : 0;
+    if (sim && dt > 0) {
+      stepSimulation(dt);
+    } else if (!sim && ready && dt > 0 && controls.tickShadow(dt)) {
+      map();
     }
     if (now - lastSampleMs >= SAMPLE_REFRESH_MS) {
       refresh();
@@ -1272,6 +1441,19 @@ const mapKeyCommand = (ev) => ({ ArrowUp: "r", ArrowDown: "f" }[ev.key] || ev.ke
 const editor = typing(input, {
   grounded: () => !aircraft?.alt,
   question: () => question,
+  previewPlan(draft) {
+    if (isGoalAgent() && !question && !preview) {
+      const resolved = resolveGoalCommand(
+        draft,
+        aircraft,
+        obstacles,
+        visibleBuildings(),
+        parse,
+      );
+      if (resolved?.steps?.length) return resolved.steps;
+    }
+    return parse(draft);
+  },
   onFocus() {
     keys.clear();
   },
@@ -1291,24 +1473,30 @@ const editor = typing(input, {
 
 $("dialog").insertAdjacentHTML(
   "beforeend",
-  "<p>Try “keep going forward”, “stop”, “what do you see?” or “take off and circle the building then land”. Hands-free listens between replies. Browser speech services may transmit audio to their provider. Say “status”, “repeat”, “run plan”, “stop” or “stop listening”. Esc stops both flight and voice.</p><p>Speak naturally or type a plan. A local AI can interpret unfamiliar wording on this Mac. Try “get us airborne to three meters, scoot ahead two meters and come back home”. If asked a question, speak again or type your answer in the same box. To revise a preview, replace the text with “actually make that five meters”.</p><p>Press / to type. Enter runs one or two actions. Three or more wait for review. Start with “preview” to review any request, and Esc stops. ↑ in an empty box recalls a previous plan. Try “face west”, “climb to 5 m” or “descend by 2 m”.</p><p>Assisted brakes on release. Bank levels out and coasts. Wind blows east. Preview pauses simulation while you review the path. Try “take off to 3 m, fly forward 3 meters, fly backwards 6 meters, then spin 180 degrees and fly up 6 meters”, “hover for 5 seconds” or “return home then land”.</p>",
+  "<p>Goal agent solves prerequisites automatically (taking off if grounded, routing around hangars and trees with A*, and replanning around drift or obstacles) with zero AI required. Try “visit hangar 2”, “fly to 15 -20 at 6 m”, “inspect nearest building and land”, or “patrol hangars”. Switch to Strict steps to verify explicit step errors.</p><p>Try “keep going forward”, “stop”, “what do you see?” or “take off and circle the building then land”. Hands-free listens between replies. Browser speech services may transmit audio to their provider. Say “status”, “repeat”, “run plan”, “stop” or “stop listening”. Esc stops both flight and voice.</p><p>Press / to type. Enter runs one or two actions. Three or more wait for review. Start with “preview” to review any request, and Esc stops. ↑ in an empty box recalls a previous plan. Optional Ollama on localhost can translate unfamiliar phrasing.</p><p>Assisted brakes on release. Bank levels out and coasts. Wind blows east. Preview pauses simulation while you review the path. Try “take off to 3 m, fly forward 3 meters, fly backwards 6 meters, then spin 180 degrees and fly up 6 meters”, “hover for 5 seconds” or “return home then land”.</p>",
 );
 
 $("#cam").insertAdjacentHTML(
   "beforeend",
-  '<div id="conditions"><select id="handling" title="Assisted velocity hold or manual bank with automatic altitude hold"><option>Assisted</option><option>Bank</option></select><select id="wind" title="Wind toward east"><option value="0">Calm</option><option value="2">2 m/s E</option><option value="5">5 m/s E</option></select><select id="tilt" aria-label="Camera tilt" title="Camera tilt relative to airframe"><option value="12">Up 12°</option><option value="0">Level</option><option value="-18" selected>Down 18°</option><option value="-45">Belly 45°</option><option value="-90">Belly 90°</option></select></div>',
+  '<div id="conditions"><select id="agent" aria-label="Agent mode" title="Goal agent solves takeoff prerequisites and obstacle detours locally without AI; Strict checks explicit steps"><option value="goal" selected>Goal agent</option><option value="strict">Strict steps</option></select><select id="handling" title="Assisted velocity hold or manual bank with automatic altitude hold"><option>Assisted</option><option>Bank</option></select><select id="wind" title="Wind toward east"><option value="0">Calm</option><option value="2">2 m/s E</option><option value="5">5 m/s E</option></select><select id="tilt" aria-label="Camera tilt" title="Camera tilt relative to airframe"><option value="12">Up 12°</option><option value="0">Level</option><option value="-18" selected>Down 18°</option><option value="-45">Belly 45°</option><option value="-90">Belly 90°</option></select></div>',
 );
 
 $("#tilt").onchange = () => {
   $("#tilt").blur();
   note(`Camera tilt · ${$("#tilt").value}°`);
 };
-for (const id of ["#handling", "#wind"]) {
+for (const id of ["#handling", "#wind", "#agent"]) {
   $(id).addEventListener("change", () => {
     if (preview || interpretation) cancel();
     $(id).blur();
   });
 }
+$("#agent").onchange = () =>
+  note(
+    isGoalAgent()
+      ? "Goal agent · Auto-takeoff, A* obstacle routing & feedback loop"
+      : "Strict steps · Explicit instruction validation only",
+  );
 $("#handling").onchange = () =>
   note(
     $("#handling").value === "Bank"
