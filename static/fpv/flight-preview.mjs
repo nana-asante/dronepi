@@ -103,6 +103,9 @@ export async function draft(text, context, signal) {
     );
   }
 
+  if (/\b(?:home|rtl|come back)\b/i.test(request)) {
+    throw Error("Controller home coordinates unavailable. No command sent.");
+  }
   const goalAgent = context.goalAgent !== false;
   const anchor = {
     x: Number.isFinite(context.x) ? context.x : 0,
@@ -173,8 +176,9 @@ export async function draft(text, context, signal) {
     }
   }
 
-  if (!goalAgent) {
-    // Enforce strict step-by-step altitude and bounds checks before accepting a draft.
+  if (steps.some(([key]) => key === "home")) throw Error("Controller home coordinates unavailable.");
+  {
+    // Validate goal and strict plans in the same frame used for rehearsal.
     const strictStart = { ...onPad(), alt: altitude, yaw };
     predict(strictStart, rebaseSteps(steps, anchor, strictStart), []);
   }
@@ -192,15 +196,23 @@ export async function draft(text, context, signal) {
   };
 }
 
+/** A live map anchor requires both independent sensor samples and a heartbeat. */
+export function freshAnchor(point, status, elapsed) {
+  return (
+    status.gps === true &&
+    Number.isFinite(elapsed) && elapsed >= 0 &&
+    [status.sample_age?.gps, status.sample_age?.position].every(
+      age => Number.isFinite(age) && age >= 0 && age + elapsed <= MAX_HEARTBEAT_AGE_SECONDS
+    ) &&
+    Number.isFinite(point?.x) && Number.isFinite(point.z) &&
+    hasFreshHeartbeat(status, elapsed)
+  );
+}
+
 /** Project a disarmed bench route preview onto the GPS map relative to the live fix. */
 // Relative rehearsal only. Never infer heading, launch position or obstacle clearance.
 export function overlay(steps, point, status, elapsed, anchor) {
-  const hasGpsAnchor =
-    Boolean(steps) &&
-    Boolean(status.gps) &&
-    Number.isFinite(point?.x) &&
-    Number.isFinite(point.z) &&
-    hasFreshHeartbeat(status, elapsed);
+  const hasGpsAnchor = Boolean(steps) && freshAnchor(point, status, elapsed);
   if (!hasGpsAnchor) return { reason: "No fresh GPS anchor." };
 
   if (status.armed !== false) {
@@ -217,7 +229,7 @@ export function overlay(steps, point, status, elapsed, anchor) {
 
   const start = onPad();
   start.yaw = Number.isFinite(point.yaw) ? point.yaw : 0;
-  const rebased = rebaseSteps(steps, anchor || { x: 0, z: 0 }, start);
+  const rebased = rebaseSteps(steps, point, start);
 
   try {
     const result = predict(start, rebased, []);
@@ -251,6 +263,7 @@ export function localPreviewPath(steps, anchor = { x: 0, z: 0 }, yaw = 0) {
 
 /** Create an isolated closed-loop shadow simulation session for preview-only Flight test rehearsal. */
 export function createShadowSession({ steps, startPoint, target = null, anchor = { x: 0, z: 0 }, wind = 0 }) {
+  if (steps.some(([key]) => key === "home")) throw Error("Controller home coordinates unavailable.");
   const anchorX = Number.isFinite(startPoint?.x) ? startPoint.x : anchor.x ?? 0;
   const anchorZ = Number.isFinite(startPoint?.z) ? startPoint.z : anchor.z ?? 0;
   const simState = {
@@ -259,11 +272,11 @@ export function createShadowSession({ steps, startPoint, target = null, anchor =
     angle: Number.isFinite(startPoint?.yaw) ? startPoint.yaw : 0,
   };
   const startLocal = { x: simState.x, z: simState.z };
-  const queue = rebaseSteps(steps, anchor, startLocal);
+  const queue = rebaseSteps(steps, {x:anchorX, z:anchorZ}, startLocal);
   const localTarget = target
     ? {
-        x: startLocal.x + (target.x - anchor.x),
-        z: startLocal.z + (target.z - anchor.z),
+        x: startLocal.x + (target.x - anchorX),
+        z: startLocal.z + (target.z - anchorZ),
         alt: target.alt,
       }
     : null;

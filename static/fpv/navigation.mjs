@@ -18,6 +18,7 @@ const BOUNDARY_EPSILON = 1e-6;
 /** Return true if a world-frame position exceeds horizontal or altitude airspace boundaries. */
 export function outsideAirspace(x, z, altitude) {
   return (
+    ![x, z, altitude].every(Number.isFinite) ||
     Math.max(Math.abs(x), Math.abs(z)) > horizontalLimit ||
     altitude > altitudeLimit + BOUNDARY_EPSILON ||
     altitude < -BOUNDARY_EPSILON

@@ -141,3 +141,41 @@ test("unit conversion integrates cleanly with goal navigation requests", () => {
   const { end } = predict(pad, goal.steps, SCENE_BLOCKS);
   assert.ok(Math.abs(end.alt - 6.096) < 0.05);
 });
+
+test("descend only after crossing a roof, even when starting high", () => {
+  const start = { ...onPad(), alt: 12, armed: true };
+  const roof = [[0, -6, 3, 5, 9]];
+  const steps = planLeg(start, { x: 0, z: -18, alt: 2 }, roof);
+  assert.equal(steps[0][3], 12);
+  assert.deepEqual(steps.at(-1), ["below", 2]);
+  for (const wind of [0, 2, 5]) assert.equal(predict(start, steps, roof, { wind }).end.alt, 2);
+});
+
+test("unreachable goals, invalid coordinates and exhausted corrections never report success", () => {
+  const start = { ...onPad(), alt: 3, armed: true };
+  assert.throws(() => planLeg(start, {x:NaN,z:1,alt:3}), /outside/);
+  assert.throws(() => planLeg(start, {x:0,z:-10,alt:3}, [[0,-2,60,1,22]]), /No collision-free/);
+  const loop = createSupervisor();
+  loop.begin({x:4,z:4,alt:3});
+  for(let i=0;i<3;i++) assert.match(loop.verifyCompletion(start, []), /Trimming/);
+  assert.throws(() => loop.verifyCompletion(start, []), /not reached/);
+  loop.begin({x:4,z:4,alt:0});
+  assert.throws(() => loop.verifyCompletion(onPad(), []), /not reached/);
+});
+
+test("a new obstruction during a relative leg preserves the original endpoint and heading", () => {
+  const state = {...onPad(), alt:3, armed:true};
+  const steps = [["w", 20], ["d", 2]];
+  const keys = new Set();
+  const loop = createSupervisor();
+  loop.begin(null);
+  let rerouted = false;
+  for(let i=0; i<120*60 && steps.length; i++){
+    const blocks = i>240 ? [[0,-5,2,1,8]] : [];
+    if(i%2===0 && loop.tick(state,steps,blocks,1/60)) rerouted = true;
+    physics(state,1/120,keys,steps,blocks);
+  }
+  assert.ok(rerouted);
+  assert.equal(steps.length,0);
+  assert.ok(Math.hypot(state.x-2,state.z+16)<0.1);
+});

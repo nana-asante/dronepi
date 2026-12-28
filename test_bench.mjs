@@ -76,6 +76,7 @@ test("commands preview locally and are never treated as authorization to send", 
     flight_controller: true,
     armed: false,
     gps: true,
+    sample_age: { gps: 0.4, position: 0.3 },
     heartbeat_age: 0.6,
     telemetry: { heading: 90 },
   };
@@ -139,6 +140,7 @@ test("Flight test solves grounded goals locally and runs closed-loop shadow simu
     flight_controller: true,
     armed: false,
     gps: true,
+    sample_age: { gps: 0.4, position: 0.3 },
     heartbeat_age: 0.5,
     telemetry: { heading: 0 },
   };
@@ -180,4 +182,20 @@ test("Flight test solves grounded goals locally and runs closed-loop shadow simu
   assert.ok(Math.hypot(snap.x - 130, snap.z - -90) < 0.35);
   assert.ok(Math.abs(snap.alt - 6) < 0.25);
   assert.match(snap.note, /Shadow complete/);
+});
+
+test("a heartbeat alone cannot validate a GPS route or provide controller home", async () => {
+  const point = {x:120,z:-80,yaw:0};
+  const status = { flight_controller:true, gps:true, armed:false, heartbeat_age:0.1 };
+  const steps = [["takeoff",3],["goto",125,-80,3]];
+  for (const sample_age of [undefined,{gps:4,position:0},{gps:0,position:2.9}]) {
+    assert.equal(overlay(steps,point,{...status,sample_age},0.2).path, undefined);
+  }
+  await assert.rejects(draft("fly to (125, -80) then return home and land",point), /home coordinates/);
+  assert.throws(() => createShadowSession({steps:[["home",0]]}), /home coordinates/);
+  const shadow = createShadowSession({steps,anchor:{x:118,z:-80},startPoint:point,target:{x:125,z:-80,alt:3}});
+  let result = shadow.snapshot();
+  for(let i=0;i<500 && result.running;i++) result = shadow.tick(0.05);
+  assert.match(result.note,/Shadow complete/);
+  assert.equal(result.x,125);
 });

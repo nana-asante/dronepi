@@ -1,4 +1,5 @@
 import { compass, launch, outsideAirspace, horizontalLimit, altitudeLimit } from "./navigation.mjs";
+import { brake } from "./dynamics.mjs";
 import { numbers } from "./pilot.mjs";
 import { inspection, perimeter } from "./vision.mjs";
 
@@ -9,7 +10,7 @@ const PATROL_ALT_M = 8;
 const INSPECTION_ALT_M = 12;
 const BUILDING_STANDOFF_M = 4;
 const OVERFLIGHT_MARGIN_M = 0.9;
-const HORIZ_CLEARANCE_STEPS_M = [1.25, 0.7, 0.35];
+const HORIZ_CLEARANCE_STEPS_M = [1.25, 0.7];
 const AIRSPACE_PADDING_M = 1;
 const GRID_STEP_M = 2;
 const GRID_MIN_COORD = -48;
@@ -261,18 +262,19 @@ function runAStar(startCell, goalCell, alt, blocks, padding) {
 
 /** Prune unnecessary intermediate waypoints using greedy line-of-sight string pulling. */
 function smoothWaypoints(points, alt, blocks, padding) {
-  if (points.length <= 2) return points;
+  if (points.length < 2) return points;
   const smoothed = [points[0]];
   let anchor = 0;
 
   while (anchor < points.length - 1) {
-    let furthest = anchor + 1;
-    for (let probe = points.length - 1; probe > anchor + 1; probe--) {
+    let furthest = anchor;
+    for (let probe = points.length - 1; probe > anchor; probe--) {
       if (segmentIsClear(points[anchor].x, points[anchor].z, points[probe].x, points[probe].z, alt, blocks, padding)) {
         furthest = probe;
         break;
       }
     }
+    if (furthest === anchor) return null;
     smoothed.push(points[furthest]);
     anchor = furthest;
   }
@@ -293,12 +295,12 @@ function pathLength(start, waypoints) {
 
 /** Compute an obstacle-free 3D leg (direct, lateral A* detour, or overflight climb) to targetPose. */
 export function planLeg(startPose, targetPose, blocks = [], focus = null) {
-  if (outsideAirspace(targetPose.x, targetPose.z, targetPose.alt)) {
+  if (outsideAirspace(startPose.x, startPose.z, startPose.alt) || outsideAirspace(targetPose.x, targetPose.z, targetPose.alt)) {
     throw Error(`Target outside ±${horizontalLimit} m or 0–${altitudeLimit} m altitude`);
   }
 
   // Ensure the endpoint itself does not sit inside a solid building/tree box.
-  const endpointBlocking = blocks.filter((block) => pointBlocked(targetPose.x, targetPose.z, targetPose.alt, block, 0.25));
+  const endpointBlocking = blocks.filter((block) => pointBlocked(targetPose.x, targetPose.z, targetPose.alt, block, RUNTIME_CLEARANCE_M));
   if (endpointBlocking.length) {
     const minClear = Math.max(...endpointBlocking.map((b) => b[4])) + OVERFLIGHT_MARGIN_M;
     throw Error(
@@ -311,6 +313,12 @@ export function planLeg(startPose, targetPose, blocks = [], focus = null) {
   const transitAlt = Math.max(startPose.alt || DEFAULT_TRANSIT_ALT_M, targetPose.alt, DEFAULT_TRANSIT_ALT_M);
   const directDist = Math.hypot(targetPose.x - startPose.x, targetPose.z - startPose.z);
   const focusArgs = focus ? [focus.cx, focus.cz] : [];
+
+  // Maintain transit clearance until directly over the checked destination.
+  if (directDist >= 0.05 && transitAlt > targetPose.alt + 0.05) {
+    const transit = planLeg(startPose, { ...targetPose, alt: transitAlt }, blocks, focus);
+    return [...transit, ["below", Number(targetPose.alt.toFixed(3))]];
+  }
 
   if (directDist < 0.05) {
     if (Math.abs(targetPose.alt - startPose.alt) < 0.05) return [];
@@ -342,7 +350,8 @@ export function planLeg(startPose, targetPose, blocks = [], focus = null) {
       transitAlt,
       blocks,
       padding,
-    ).slice(1);
+    )?.slice(1);
+    if (!combined) continue;
     lateralRoute = { waypoints: combined, length: pathLength(startPose, combined) };
     break;
   }
@@ -355,7 +364,7 @@ export function planLeg(startPose, targetPose, blocks = [], focus = null) {
       .filter((block) => segmentIntersectsBox(startPose.x, startPose.z, targetPose.x, targetPose.z, transitAlt, block, HORIZ_CLEARANCE_STEPS_M[1]))
       .map((block) => block[4]),
   );
-  const overAlt = Number((maxBlockedHeight + OVERFLIGHT_MARGIN_M).toFixed(2));
+  const overAlt = Math.ceil((maxBlockedHeight + OVERFLIGHT_MARGIN_M) * 100) / 100;
   if (maxBlockedHeight > 0 && overAlt <= altitudeLimit && overAlt > transitAlt) {
     overflightRoute = { alt: overAlt, length: directDist + 2 * (overAlt - transitAlt) };
   }
@@ -482,9 +491,7 @@ function planBuildingOrbit(building, state, blocks, reverse, finish) {
   const [entryX, entryZ] = ordered[0];
   const approach = planLeg(sim, { x: entryX, z: entryZ, alt: INSPECTION_ALT_M }, blocks, building);
   if (approach.length > 1) notes.push("Obstacle detour");
-  approach.forEach((step) => {
-    if (step[0] !== "above") steps.push(step);
-  });
+  steps.push(...approach);
 
   ordered.forEach(([x, z], idx) => {
     steps.push(["inspect", idx, x, z, cx, cz]);
@@ -616,6 +623,7 @@ export function parseGoalRequest(text, state, blocks = [], visible = [], options
       steps.push(...planLeg(sim, { ...point, alt: patrolAlt }, blocks, nextBuilding));
       sim.x = point.x;
       sim.z = point.z;
+      sim.alt = patrolAlt;
     }
 
     let finalTarget = { x: sim.x, z: sim.z, alt: patrolAlt };
@@ -666,6 +674,7 @@ export function parseGoalRequest(text, state, blocks = [], visible = [], options
     const targetZ = Number(coordMatch[2]);
     const anchor = options.relativeAnchor;
     if (anchor) {
+      if (suffixes.returnHome) throw Error("Controller home coordinates unavailable.");
       const plan = buildTargetGoalPlan(
         { ...state, x: 0, z: 0 },
         { x: targetX - anchor.x, z: targetZ - anchor.z },
@@ -822,6 +831,10 @@ export function resolveGoalCommand(text, state, blocks = [], visible = [], parse
 /** Compute the destination 3D coordinates represented by the head of a step queue. */
 export function findTargetWaypoint(state, step) {
   if (!step) return null;
+  if (state.goal?.step === step) {
+    const { x, z, alt } = state.goal;
+    return { x, z, alt };
+  }
   const [key, v1, v2, v3] = step;
   if (key === "goto") return { x: v1, z: v2, alt: v3 };
   if (key === "inspect") return { x: v2, z: v3, alt: state.alt };
@@ -898,60 +911,39 @@ export function createSupervisor() {
         return null;
       }
 
-      if (cooldown <= 0 && imminentObstacle(state, blocks) && replans < MAX_REPLANS_PER_RUN) {
-        const dest = findTargetWaypoint(state, head);
-        if (dest && !segmentIsClear(state.x, state.z, dest.x, dest.z, Math.max(state.alt, dest.alt), blocks, RUNTIME_CLEARANCE_M)) {
-          try {
-            const detour = planLeg(state, dest, blocks);
-            if (detour.length) {
-              queue.splice(0, 1, ...detour);
-              state.goal = null;
-              replans++;
-              cooldown = 1.2;
-              return "Loop · Re-routed around obstacle";
-            }
-          } catch {
-            /* Keep active plan and let collision recovery handle tight pockets. */
-          }
-        }
-      }
-
-      return null;
-    },
-
-    /** Recover from a runtime collision exception by climbing or re-routing cleanly. */
-    recover(state, queue, blocks) {
-      if (!queue.length || replans >= MAX_REPLANS_PER_RUN || !state.alt) return null;
-
-      const head = queue[0];
+      if (!imminentObstacle(state, blocks)) return null;
       const dest = findTargetWaypoint(state, head);
-      if (!dest) return null;
+      if (!dest || segmentIsClear(state.x, state.z, dest.x, dest.z, Math.max(state.alt, dest.alt), blocks, RUNTIME_CLEARANCE_M)) return null;
+      if (replans >= MAX_REPLANS_PER_RUN) throw Error("Stopped · Replan limit reached");
+      if (cooldown > 0) return null;
 
-      try {
-        const safeAlt = Math.min(altitudeLimit - 0.5, state.alt + 1.5);
-        const detour = planLeg({ ...state, alt: safeAlt }, dest, blocks);
-        if (!detour.length) return null;
-        queue.splice(0, 1, ["above", Number(safeAlt.toFixed(2))], ...detour);
-        state.goal = null;
-        replans++;
-        cooldown = 1.0;
-        return "Loop · Avoided collision and replanned";
-      } catch {
-        return null;
-      }
+      // Snapshot the original absolute goal before braking clears the active step.
+      const yaw = state.goal?.yaw;
+      brake(state);
+      const detour = planLeg(state, dest, blocks);
+      if (!detour.length) throw Error("Stopped · No clear detour");
+      if (Number.isFinite(yaw)) detour.push(["heading", ((yaw % 360) + 360) % 360]);
+      queue.splice(0, 1, ...detour);
+      replans++;
+      cooldown = 1.2;
+      return "Loop · Re-routed around obstacle";
     },
 
     /** Trim final position/altitude if strong wind left residual drift at goal completion. */
-    verifyCompletion(state, queue) {
-      if (queue.length || !goalTarget || goalTarget.alt === 0 || replans >= MAX_REPLANS_PER_RUN) {
+    verifyCompletion(state, queue, blocks = []) {
+      if (queue.length || !goalTarget) {
         return null;
       }
 
       const distErr = Math.hypot(state.x - goalTarget.x, state.z - goalTarget.z);
       const altErr = Math.abs(state.alt - goalTarget.alt);
+      if (!Number.isFinite(distErr + altErr)) throw Error("Stopped · Invalid final pose");
       if (distErr > GOAL_POS_TOLERANCE_M || altErr > GOAL_ALT_TOLERANCE_M) {
         replans++;
-        queue.push(["goto", goalTarget.x, goalTarget.z, goalTarget.alt]);
+        if (goalTarget.alt === 0 || !state.alt || replans > MAX_REPLANS_PER_RUN) {
+          throw Error("Stopped · Goal not reached within tolerance");
+        }
+        queue.push(...planLeg(state, goalTarget, blocks));
         return `Loop · Trimming ${distErr.toFixed(1)} m drift`;
       }
 

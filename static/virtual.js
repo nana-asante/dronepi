@@ -26,6 +26,50 @@ let lastFrame = 0;
 let previousPhase;
 let position = [0, 0, 0];
 let launch;
+let planner,
+  follow,
+  receivedAt = 0;
+let route = [];
+const goalState = $("#goalState");
+import("./sitl-goal.mjs")
+  .then((module) => {
+    planner = module;
+  })
+  .catch((error) => {
+    goalState.textContent = error.message;
+  });
+
+function stopGoal(message) {
+  follow = null;
+  goalState.textContent = message;
+  $("#stopGoal").hidden = true;
+}
+
+$("#runGoal").onclick = () => {
+  if (
+    follow ||
+    !planner ||
+    info?.phase !== "Ready" ||
+    !info.fresh ||
+    info.armed
+  )
+    return;
+  try {
+    route = planner.compileGoal($("#goalText").value, info.yaw);
+    follow = planner.followGoal(route, performance.now());
+    clearInput();
+    action = "takeoff";
+    $("#stopGoal").hidden = false;
+    goalState.textContent = "Starting goal";
+  } catch (error) {
+    route = [];
+    stopGoal(error.message);
+  }
+};
+$("#stopGoal").onclick = () => {
+  stopGoal("Cancelled · landing");
+  action = "land";
+};
 
 const STATUS_LABELS = {
   Starting: "Calibrating",
@@ -38,7 +82,8 @@ const STATUS_LABELS = {
 };
 
 const PHASE_HINTS = {
-  Ready: "Fly a short circuit with automatic landing, or take off and steer with the keys below.",
+  Ready:
+    "Fly a short circuit with automatic landing, or take off and steer with the keys below.",
   Preflight: "Waiting for the simulated flight controller.",
   Climbing: "Climbing to a hover over the launch point.",
   Demo: "Flying four legs, then landing. Press any movement key to take control.",
@@ -49,7 +94,10 @@ const PHASE_HINTS = {
 /** Apply incoming SITL telemetry packet to HUD readouts, buttons, and smoothed flight path. */
 function update(snapshot) {
   if (snapshot.xyz) {
-    if (!launch || (snapshot.phase === "Preflight" && previousPhase !== "Preflight")) {
+    if (
+      !launch ||
+      (snapshot.phase === "Preflight" && previousPhase !== "Preflight")
+    ) {
       launch = snapshot.xyz.slice(0, 2);
     }
     snapshot.xyz = [
@@ -59,7 +107,17 @@ function update(snapshot) {
     ];
   }
 
+  receivedAt = performance.now();
   info = snapshot;
+  $("#runGoal").disabled =
+    !planner ||
+    !!follow ||
+    !info.fresh ||
+    info.phase !== "Ready" ||
+    info.armed ||
+    info.mode !== 5;
+  if (!$("#runGoal").disabled && goalState.textContent === "Waiting for SITL")
+    goalState.textContent = "Ready · virtual flight only";
   const phase = snapshot.phase;
   if (phase === "Preflight" && previousPhase !== phase) path = [];
   previousPhase = phase;
@@ -77,10 +135,14 @@ function update(snapshot) {
 
   for (const el of [$("#demo"), $("#takeoff")]) {
     el.hidden = snapshot.armed;
-    el.disabled = !snapshot.online || phase !== "Ready" || snapshot.mode !== LOITER_CUSTOM_MODE;
+    el.disabled =
+      !!follow ||
+      !snapshot.online ||
+      phase !== "Ready" ||
+      snapshot.mode !== LOITER_CUSTOM_MODE;
   }
 
-  $("#edit").disabled = snapshot.armed;
+  $("#edit").disabled = !!follow || snapshot.armed;
   $("#land").hidden = !snapshot.armed;
   $("#land").disabled = phase === "Landing";
   $("#hold").hidden = !sim.active;
@@ -134,6 +196,7 @@ function connect() {
     for (const el of $$("button", $("#side"))) el.disabled = true;
     $("#reconnect").hidden = false;
     $("#reconnect").disabled = false;
+    if (follow) stopGoal("Stopped · connection lost");
     info = null;
   };
 }
@@ -205,7 +268,10 @@ function paint(canvas, isMini, timeMs) {
 
   const ctx = canvas.getContext("2d");
   const ratio = Math.min(devicePixelRatio, 2);
-  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+  if (
+    canvas.width !== Math.round(width * ratio) ||
+    canvas.height !== Math.round(height * ratio)
+  ) {
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
   }
@@ -219,7 +285,9 @@ function paint(canvas, isMini, timeMs) {
 
   const center = isMini
     ? [bounds.x + bounds.w / 2 - home[0], bounds.y + bounds.h / 2 - home[1]]
-    : following || Math.abs(x) * pxPerMeter > width * 0.38 || Math.abs(y) * pxPerMeter > height * 0.38
+    : following ||
+        Math.abs(x) * pxPerMeter > width * 0.38 ||
+        Math.abs(y) * pxPerMeter > height * 0.38
       ? [x, y]
       : [0, 0];
 
@@ -228,10 +296,41 @@ function paint(canvas, isMini, timeMs) {
 
   ctx.fillStyle = "#27382d";
   ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(aerial, sx(bounds.x - home[0]), sy(bounds.y - home[1]), bounds.w * pxPerMeter, bounds.h * pxPerMeter);
+  ctx.drawImage(
+    aerial,
+    sx(bounds.x - home[0]),
+    sy(bounds.y - home[1]),
+    bounds.w * pxPerMeter,
+    bounds.h * pxPerMeter,
+  );
   ctx.fillStyle = "#14261f40";
   ctx.fillRect(0, 0, width, height);
 
+  if (planner && !isMini) {
+    ctx.save();
+    ctx.strokeStyle = "#ffc66a";
+    planner.hangars.forEach(([cx, cz, w, d], i) => {
+      ctx.strokeRect(
+        sx(cx - planner.launch.x - w),
+        sy(cz - planner.launch.z - d),
+        2 * w * pxPerMeter,
+        2 * d * pxPerMeter,
+      );
+      ctx.fillStyle = "#fff";
+      ctx.fillText(
+        "H" + (i + 1),
+        sx(cx - planner.launch.x),
+        sy(cz - planner.launch.z),
+      );
+    });
+    ctx.strokeStyle = "#65f9da";
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(sx(0), sy(0));
+    for (const pt of route) ctx.lineTo(sx(pt.x), sy(pt.z));
+    ctx.stroke();
+    ctx.restore();
+  }
   if (isMini) {
     ctx.save();
     ctx.translate(sx(x), sy(y));
@@ -245,7 +344,8 @@ function paint(canvas, isMini, timeMs) {
     return;
   }
 
-  const scaleMeters = pxPerMeter < 4 ? 25 : pxPerMeter < 12 ? 10 : pxPerMeter < 30 ? 5 : 2;
+  const scaleMeters =
+    pxPerMeter < 4 ? 25 : pxPerMeter < 12 ? 10 : pxPerMeter < 30 ? 5 : 2;
   $("#scale").style.width = `${scaleMeters * pxPerMeter}px`;
   $("#scale").textContent = `${scaleMeters} m`;
 
@@ -279,7 +379,9 @@ function renderFrame(timeMs) {
   if (timeMs - lastFrame > FRAME_STEP_MS) {
     lastFrame = timeMs;
     if (info?.xyz) {
-      position = position.map((val, idx) => val + (info.xyz[idx] - val) * POSITION_SMOOTHING);
+      position = position.map(
+        (val, idx) => val + (info.xyz[idx] - val) * POSITION_SMOOTHING,
+      );
     }
     if (mapView && aerial.naturalWidth) {
       paint($("#map"), false, timeMs);
@@ -291,7 +393,12 @@ function renderFrame(timeMs) {
 
 $(".keys").innerHTML = Object.entries(movements)
   .map(([key, label]) =>
-    btn("move:" + key, `<strong>${esc(controlLabel(key))}</strong>${label}`, null, "outline"),
+    btn(
+      "move:" + key,
+      `<strong>${esc(controlLabel(key))}</strong>${label}`,
+      null,
+      "outline",
+    ),
   )
   .join("");
 bindSimButtons();
@@ -329,18 +436,52 @@ window.addEventListener("gamepaddisconnected", () => {
 });
 window.addEventListener("blur", () => {
   clearInput();
-  if (info?.armed) action = "land";
+  if (info?.armed || follow) action = "land";
+  if (follow) stopGoal("Stopped · focus lost");
 });
 window.addEventListener("pagehide", () => ws?.close());
 
 setInterval(() => {
-  if (ws?.readyState !== 1 || document.hidden || ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
-  const axes = sim.active && document.hasFocus() && !dialog.open ? inputAxes(performance.now()) : {};
+  if (
+    ws?.readyState !== 1 ||
+    document.hidden ||
+    ws.bufferedAmount > MAX_WS_BUFFERED_BYTES
+  )
+    return;
+  const axes =
+    sim.active && document.hasFocus() && !dialog.open
+      ? inputAxes(performance.now())
+      : {};
+  let sticks = [
+    axes.right || 0,
+    axes.forward || 0,
+    axes.climb || 0,
+    axes.yaw || 0,
+  ];
+  if (follow) {
+    try {
+      if (!document.hasFocus() || performance.now() - receivedAt > 400)
+        throw Error("Simulator link paused");
+      if ((action && action !== "takeoff") || sticks.some(Boolean)) {
+        stopGoal("Goal cancelled · operator control");
+      } else {
+        const result = follow(info, performance.now());
+        goalState.textContent = result.label;
+        if (result.done) stopGoal(result.label);
+        if (result.action) action = result.action;
+        if (result.axes) sticks = result.axes;
+      }
+    } catch (error) {
+      stopGoal("Stopped · " + error.message);
+      action = "land";
+      sticks = [0, 0, 0, 0];
+    }
+  }
   ws.send(
     JSON.stringify({
       at: Date.now(),
       action,
-      axes: [axes.right || 0, axes.forward || 0, axes.climb || 0, axes.yaw || 0],
+      axes: sticks,
     }),
   );
   action = "";
@@ -350,6 +491,7 @@ fetch("/terrain")
   .then((res) => res.json())
   .then((data) => {
     mapView = data;
+    if (data.grid) $("#credit").textContent = "Virtual grid";
     home = [data.base.x + data.base.w / 2, data.base.y + data.base.h / 2];
     aerial.src = "/aerial";
     requestAnimationFrame(renderFrame);

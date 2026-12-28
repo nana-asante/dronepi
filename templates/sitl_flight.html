@@ -198,7 +198,12 @@
       </div>
       <section class="practice" id="side">
         <div id="overview"><canvas id="mini"></canvas><span>Flight overview</span></div>
-        <h2>Virtual flight</h2>
+        <h2>Goal Agent · SITL</h2>
+        <label for="goalText">Virtual hangars · coordinates in simulator meters</label>
+        <input id="goalText" maxlength="500" style="width:100%;padding:9px;margin:8px 0" value="fly to (4, 0) at 3 m then return home and land">
+        <button id="runGoal" class="primary full" disabled>Run goal in SITL</button>
+        <button id="stopGoal" class="outline full" hidden>Stop goal and land</button>
+        <p id="goalState" role="status">Waiting for SITL</p>
         <p id="help">Waiting for the virtual GPS and position estimate.</p>
         <button class="primary full" id="demo" disabled>Fly a demo circuit</button>
         <button class="outline full" id="takeoff" disabled>Take off manually</button>

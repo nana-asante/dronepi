@@ -1,3 +1,4 @@
+import { hangars } from "./hangars.mjs";
 import { mountCamera } from "./mount.js";
 import * as T from "./three.module.min.js";
 
@@ -21,12 +22,6 @@ const BUILDING_MIN_HALF_SPAN_M = 5;
 const MIN_BUILDING_VOTES = 4;
 const CENTER_VIEW_THRESHOLD = 0.24;
 
-const HANGAR_COORDS = [
-  [-12, -8],
-  [-12, -32],
-  [17, 26],
-  [22, -45],
-];
 const TREE_COUNT = 230;
 const GRASS_TUFT_COUNT = 1400;
 
@@ -209,8 +204,9 @@ function populateTerrainAndObstacles({ addItem }) {
     );
   }
 
-  for (const [x, z] of HANGAR_COORDS) {
-    obstacles.push([x, z, 6.5, 9.5, 7]);
+  for (const block of hangars) {
+    const [x, z] = block;
+    obstacles.push(block.slice());
     addItem(x, 2.5, z, 12, 5, 18, 0xc5cacf);
     for (const side of [-1, 1]) {
       addItem(x + 3 * side, 5.8, z, 6.7, 0.24, 18.8, 0x47515a, "box", -side * 0.25);

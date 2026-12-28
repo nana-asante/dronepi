@@ -46,7 +46,7 @@ No hardware is needed for Simulation. For live telemetry, camera video, and benc
 
 - **Goal Agent vs. Strict steps:** Simulation defaults to **Goal agent** (top-left selector, **zero AI required**). It automatically inserts takeoff prerequisites when grounded, routes around hangars and trees using A* + overflight fallback, replans dynamically if drift/obstacles appear mid-flight, and trims residual wind error on arrival. Switch to **Strict steps** to enforce explicit step-by-step errors (`Grounded`, `Obstacle`, etc.).
 - **Take off & keyboard flight:** Click **Take off → Run in sim** (or type `take off to 3 m` and press **Enter**). Fly with **W/A/S/D** (move/strafe), **Q/E** (yaw), and **↑/↓** (altitude). Switch between **Assisted** (auto-brake) and **Bank** (coast), or enable wind. **Esc** or **Space** stops any active plan.
-- **Typed English goals & plans:** Press **/** or click the command bar. Works 100% locally for both direct step plans (`meters`, `feet`/`inches`, `degrees`, `seconds`, squares) and high-level goals (`go to (15, -20)`, `visit hangar 2`, `inspect nearest building`, `patrol hangars`). Recall history with **↑**.
+- **Typed English goals & plans:** Press **/** or click the command bar. Works 100% locally for both direct step plans (`meters`, `feet`/`inches`, `degrees`, `seconds`, squares) and high-level goals (`go to (15, -20) at 12 m`, `visit hangar 2`, `inspect nearest building`, `patrol hangars`). Recall history with **↑**.
 - **Voice control:** Click **Hands-free** and allow microphone access in Chrome; say `stop listening` to turn it off. (Uses browser speech recognition.)
 - **Cameras & 3D spatial view:** Switch mounts (`Up 12°`, `Level`, `Down 18°`, `Belly 45°`, `Belly 90°`). Spatial view (`02`) renders Solid/Cloud in sim or single-frame relative depth (`depth.onnx`) on live Pi frames (visualization only, not metric range).
 - **Maps & Flight recorder:** Switch between `Offline` (bundled TIGER/Line 2024 Tennessee county roads), `TN aerial`, `Aerial`, `Streets`, and `Local` grid. Use **Pause**, **● Record**, **CSV** export, or **Logs → Load example** to scrub recorded runs and export silent WebM clips.
@@ -135,7 +135,38 @@ node --test test_*.mjs && node test_simulation.cjs
 # Browser E2E tests (with local server running on :18747 + Chrome + playwright-core)
 node test_typing.cjs
 node test_dialogue.cjs
+node test_goal_scene.cjs
 ```
 
 - **Bundled browser assets (`static/fpv/`):** Three.js `0.180.0`, ONNX Runtime Web `1.22.0`, quantized [Depth Anything V2 Small ONNX](https://huggingface.co/onnx-community/depth-anything-v2-small), and 2024 Census TIGER/Line county road overlays (`static/fpv/tn/`). License files sit alongside each asset.
 - **Optional NAIP Tennessee Aerial Imagery:** `TN aerial` downloads USGS National Agriculture Imagery Program tiles locally into `static/fpv/tennessee-aerial/` (gitignored). Run `python3 tools/tennessee_aerial.py` while online to fetch or resume tiles (skips completed files; pauses below 20 GiB free space).
+
+
+## Goal Agent in ArduCopter SITL (Mac)
+
+This optional page starts its own ArduCopter simulator. It accepts no physical controller address and uses a fresh temporary directory, private pseudo-terminal and local virtual inputs. Leave the Pi disconnected. From this repository, use a Python virtual environment and an ArduPilot checkout with a built Copter SITL binary.
+
+```sh
+python3 -m pip install flask flask-sock -r requirements-telemetry.txt
+python3 sitl_flight.py /path/to/ardupilot
+```
+
+Open **http://127.0.0.1:18745/** in one foreground tab. Wait for **Ready**, then choose **Run goal in SITL**. Try `fly to (4, 0) at 3 m then return home and land`, `visit hangar 1 then return home and land`, or `patrol hangars and land`. Click **Stop goal and land** to interrupt. Losing focus requests landing. Loss of control updates expires the simulator lease. Stop the server with Ctrl-C.
+
+- Coordinates use the FPV scene, with launch at (0, 4), east along positive X and south along positive Z. The SITL map shows offsets from launch. The dashed line is the plan. The moving trace comes from ArduCopter telemetry.
+- The adapter uses the shared Goal Agent to plan around four virtual hangars. It converts each step to a fixed endpoint, then checks measured position, speed, altitude and heading before advancing. Landing completion requires reported disarm near the planned endpoint. A goal without landing ends in simulated Loiter.
+- This sandbox uses a single takeoff and a minimum 2 m airborne endpoint. It does not import rendered trees, infer obstacles from imagery or dynamically rebuild the route. The map background is illustrative. Missing imagery falls back to a grid.
+- To repeat the browser checks, close other SITL tabs, keep the server running and run `node test_sitl.cjs` with Chrome and playwright-core available. Supply quoted mission strings for additional flights. Run `node test_sitl.cjs --interrupt` for blocked destinations, cancellation and manual takeover. The test uses the isolated local simulator only.
+
+### Goal Agent validation and flight limitations
+
+The browser scene test runs ten missions at each of 0, 2 and 5 m/s simulated wind. It uses the rendered scene’s obstacle list and checks arrival, landing state and rejection of a blocked destination. The simulator has exact map geometry, idealized braking and a controller that snaps settled positions to targets. These tests cannot establish real positioning accuracy or stopping distance.
+
+Flight test and Shadow Loop only rehearse routes. GPS and heartbeat freshness govern map display. Indoor rehearsal has no geographic reference. The controller home position, terrain and obstacle clearance are unverified. There is no switch that enables autonomous flight after these checks.
+
+Before considering hardware integration, collect evidence for each item below. Treat missing evidence as unresolved.
+
+- Compare the planned and observed tracks using a firmware-matched software-in-the-loop environment. Include timing delays, position drift, wind, interruption and loss of sensor data. The local SITL sandbox runs Goal Agent waypoints using simulated Loiter inputs. Its firmware and airframe can differ from the aircraft.
+- Verify coordinate frames, altitude reference, controller home and sensor timestamps against independent observations. Establish measured uncertainty and clearance limits.
+- Validate command rejection, pilot takeover, geofence, battery and link-loss behavior independently of the browser. Record observed behavior and controller logs for review.
+- Keep live actuation disabled pending a separate integration and safety review. A successful shadow run provides no aircraft authorization.

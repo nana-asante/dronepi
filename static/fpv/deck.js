@@ -691,7 +691,7 @@ async function runSimulationCommand() {
       const hardSyntaxError =
         !text.trim() ||
         text.length > 1200 ||
-        /at most|exceeds|unsupported|after the separator|already landed|outside ±|destination is obstructed/i.test(
+        /at most|exceeds|unsupported|after the separator|already landed|outside ±|destination is obstructed|destination is blocked|no collision-free route|perimeter crosses/i.test(
           parseError.message,
         ) ||
         /\b(?:arm|disarm|motors?)\b/i.test(text);
@@ -709,6 +709,11 @@ async function runSimulationCommand() {
       assisted = ai.assisted;
     }
 
+    if (!steps.length) {
+      resetConversation();
+      note("Already at the requested goal.");
+      return "Already at the requested goal.";
+    }
     forecast = predict(aircraft, steps, obstacles, { wind: parseFloat($("#wind").value) });
     preview = steps;
     pendingGoalTarget = resolvedTarget;
@@ -867,7 +872,7 @@ function stepSimulation(dt) {
       if (physics(aircraft, h, cruise || keys, pendingSteps, obstacles, settings)) {
         lastSampleMs = 0;
         if (!pendingSteps.length && goalAgent) {
-          const trimNote = supervisor.verifyCompletion(aircraft, pendingSteps);
+          const trimNote = supervisor.verifyCompletion(aircraft, pendingSteps, obstacles);
           if (trimNote) {
             note(trimNote);
             dt -= h;
@@ -886,15 +891,7 @@ function stepSimulation(dt) {
       dt -= h;
     }
   } catch (error) {
-    if (goalAgent && pendingSteps.length && /Obstacle/.test(error.message)) {
-      brake(aircraft);
-      const recovered = supervisor.recover(aircraft, pendingSteps, obstacles);
-      if (recovered) {
-        note(recovered);
-        chat.say("Avoiding obstacle and replanning.");
-        return;
-      }
-    }
+    // A collision is a hard stop. Never resume with an unverified climb.
     cancel();
     brake(aircraft);
     lastNudge = undefined;
@@ -1473,7 +1470,7 @@ const editor = typing(input, {
 
 $("dialog").insertAdjacentHTML(
   "beforeend",
-  "<p>Goal agent solves prerequisites automatically (taking off if grounded, routing around hangars and trees with A*, and replanning around drift or obstacles) with zero AI required. Try “visit hangar 2”, “fly to 15 -20 at 6 m”, “inspect nearest building and land”, or “patrol hangars”. Switch to Strict steps to verify explicit step errors.</p><p>Try “keep going forward”, “stop”, “what do you see?” or “take off and circle the building then land”. Hands-free listens between replies. Browser speech services may transmit audio to their provider. Say “status”, “repeat”, “run plan”, “stop” or “stop listening”. Esc stops both flight and voice.</p><p>Press / to type. Enter runs one or two actions. Three or more wait for review. Start with “preview” to review any request, and Esc stops. ↑ in an empty box recalls a previous plan. Optional Ollama on localhost can translate unfamiliar phrasing.</p><p>Assisted brakes on release. Bank levels out and coasts. Wind blows east. Preview pauses simulation while you review the path. Try “take off to 3 m, fly forward 3 meters, fly backwards 6 meters, then spin 180 degrees and fly up 6 meters”, “hover for 5 seconds” or “return home then land”.</p>",
+  "<p>Goal agent solves prerequisites automatically (taking off if grounded, routing around hangars and trees with A*, and replanning around drift or obstacles) with zero AI required. Try “visit hangar 2”, “fly to 15 -20 at 12 m”, “inspect nearest building and land”, or “patrol hangars”. Switch to Strict steps to verify explicit step errors.</p><p>Try “keep going forward”, “stop”, “what do you see?” or “take off and circle the building then land”. Hands-free listens between replies. Browser speech services may transmit audio to their provider. Say “status”, “repeat”, “run plan”, “stop” or “stop listening”. Esc stops both flight and voice.</p><p>Press / to type. Enter runs one or two actions. Three or more wait for review. Start with “preview” to review any request, and Esc stops. ↑ in an empty box recalls a previous plan. Optional Ollama on localhost can translate unfamiliar phrasing.</p><p>Assisted brakes on release. Bank levels out and coasts. Wind blows east. Preview pauses simulation while you review the path. Try “take off to 3 m, fly forward 3 meters, fly backwards 6 meters, then spin 180 degrees and fly up 6 meters”, “hover for 5 seconds” or “return home then land”.</p>",
 );
 
 $("#cam").insertAdjacentHTML(
@@ -1487,7 +1484,8 @@ $("#tilt").onchange = () => {
 };
 for (const id of ["#handling", "#wind", "#agent"]) {
   $(id).addEventListener("change", () => {
-    if (preview || interpretation) cancel();
+    if (id === "#agent" && pendingSteps.length) stop();
+    else if (preview || interpretation) cancel();
     $(id).blur();
   });
 }

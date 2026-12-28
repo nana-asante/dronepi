@@ -82,6 +82,9 @@ class VirtualCopter:
         self.since = 0
         self.demo = False
         self.speed = 0
+        self.velocity = [0, 0, 0]
+        self.attitude_at = self.gps_at = 0
+        self.cancel_pending = False
         self.gps = 0
         self.hold = False
         self.boot = now()
@@ -101,17 +104,20 @@ class VirtualCopter:
             return
 
         if kind == "LOCAL_POSITION_NED":
-            # Convert NED (North, East, Down) to dashboard East-North-Up meters.
+            # Convert NED (North, East, Down) to dashboard East-South-Up meters.
+            self.velocity = [msg.vy, -msg.vx, -msg.vz]
             self.position = [msg.y, -msg.x, max(0, -msg.z)]
             self.fix = now()
             self.speed = math.hypot(msg.vx, msg.vy)
             return
 
         if kind == "ATTITUDE":
+            self.attitude_at = now()
             self.heading = math.degrees(msg.yaw) % 360
             return
 
         if kind == "GPS_RAW_INT":
+            self.gps_at = now()
             self.gps = msg.fix_type
             return
 
@@ -128,6 +134,8 @@ class VirtualCopter:
         return {
             "phase": self.phase,
             "xyz": self.position,
+            "velocity": self.velocity,
+            "fresh": self._is_link_fresh(now()),
             "yaw": self.heading,
             "armed": self.armed,
             "speed": self.speed,
@@ -143,6 +151,9 @@ class VirtualCopter:
             timestamp < self.deadline
             and timestamp - self.last < HEARTBEAT_STALE_SECONDS
             and bool(self.position)
+            and self.gps >= MIN_GPS_3D_FIX
+            and timestamp - self.gps_at < HEARTBEAT_STALE_SECONDS
+            and timestamp - self.attitude_at < POSITION_STALE_SECONDS
             and timestamp - self.fix < POSITION_STALE_SECONDS
         )
 
@@ -164,16 +175,23 @@ class VirtualCopter:
             self.step("Ready")
 
         if action in ("takeoff", "demo") and fresh and self.phase == "Ready" and self.mode == LOITER_CUSTOM_MODE and not self.armed:
+            self.cancel_pending = False
             self.demo = action == "demo"
             radio.command_long_send(1, 1, mav.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0)
             self.step("Preflight")
 
         if self.phase == "Preflight":
+            if not fresh or action in ("hold", "land"):
+                self.cancel_pending = True
             if self.armed:
-                self.step("Climbing" if fresh else "Landing")
+                self.step("Landing" if self.cancel_pending else "Climbing")
             elif timestamp - self.since > PREFLIGHT_TIMEOUT_SECONDS:
                 self.step("Ready")
 
+        if self.phase == "Ready" and self.armed:
+            self.step("Landing")
+        if action == "hold" and self.phase == "Climbing":
+            self.step("Landing")
         if action == "land" and self.armed:
             self.step("Landing")
 
@@ -272,7 +290,7 @@ def index():
 @app.get("/terrain")
 def terrain():
     """Expose mapped base image bounds for scaling the SITL ground plane."""
-    return {"base": {key: base[key] for key in ("x", "y", "w", "h")}}
+    return {"base": {key: base[key] for key in ("x", "y", "w", "h")}, "grid": image.suffix == ".svg"}
 
 
 @app.get("/aerial")
@@ -284,10 +302,12 @@ def aerial():
 def _valid_flight_axes(message):
     """Validate client timestamp freshness and normalized [-1, 1] stick axes."""
     axes = message["axes"]
+    if type(message["at"]) not in (int, float) or not math.isfinite(message["at"]):
+        return False
     if abs(time.time() * 1000 - message["at"]) > MAX_CLIENT_CLOCK_DRIFT_MS:
         return False
 
-    if len(axes) != 4:
+    if not isinstance(axes, list) or len(axes) != 4:
         return False
 
     return all(type(val) in (float, int) and -1 <= val <= 1 for val in axes)
@@ -328,9 +348,13 @@ def _main(ardupilot_root):
     """Launch child ArduCopter SITL binary attached to a private PTY and start Flask."""
     global base, image
     maps_dir = ardupilot_root.parent / "bundle/site/data"
-    records = json.loads((maps_dir / "farm.json").read_text())
-    base = records["base"]
-    image = maps_dir / base["id"]
+    if (maps_dir / "farm.json").is_file():
+        records = json.loads((maps_dir / "farm.json").read_text())
+        base = records["base"]
+        image = maps_dir / base["id"]
+    if not image or not image.is_file():
+        base = dict(x=-75, y=-75, w=150, h=150)
+        image = Path(__file__).parent / "static/sitl-grid.svg"
 
     with tempfile.TemporaryDirectory() as scratch:
         extra_parm = Path(scratch) / "flight.parm"

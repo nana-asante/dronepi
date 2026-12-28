@@ -1,6 +1,7 @@
 import {
   createShadowSession,
   draft,
+  freshAnchor,
   localPreviewPath,
   overlay,
   report,
@@ -446,20 +447,28 @@ export function benchBar(readButton, note, currentPoint) {
       if (task.signal.aborted || session !== id) return;
 
       context = result;
-      lastDraft = result;
+      const draftPoint = currentPoint();
       const plot = result.previous
-        ? overlay(result.previous, currentPoint(), status, ageSeconds(), result.anchor)
+        ? overlay(result.previous, draftPoint, status, ageSeconds(), result.anchor)
         : {};
       const fallbackPath =
-        !plot.path && result.previous
+        !plot.path && !hasPoint && !status.gps && result.previous
           ? localPreviewPath(result.previous, result.anchor, point?.yaw ?? 0)
           : null;
 
-      route = plot.path || fallbackPath;
-      rehearseBtn.hidden = !result.previous?.length;
+      // Keep unanchored rehearsals off the GPS route layer.
+      route = plot.path || fallbackPath || null;
+      lastDraft = {
+        ...result,
+        anchored: Boolean(plot.path),
+        startPoint: plot.path
+          ? { x: draftPoint.x, z: draftPoint.z, yaw: draftPoint.yaw }
+          : { ...result.anchor, yaw: point?.yaw ?? 0 },
+      };
+      rehearseBtn.hidden = !result.previous?.length || status.armed === true || !(plot.path || fallbackPath);
 
       const bannerNotes = result.notes?.length ? ` · ${result.notes.join(" + ")}` : "";
-      card.querySelector("b").textContent = `LOCAL PREVIEW${bannerNotes} · NOT SENT`;
+      card.querySelector("b").textContent = `LOCAL PREVIEW${bannerNotes} · NOT SENT · Terrain and obstacles unchecked`;
       card.querySelector("p").textContent = result.summary;
       card.querySelector("small").textContent = plot.path
         ? plot.reason
@@ -485,11 +494,9 @@ export function benchBar(readButton, note, currentPoint) {
     }
     if (!lastDraft?.previous?.length) return;
 
-    const point = currentPoint();
-    const hasPoint = Number.isFinite(point?.x) && Number.isFinite(point?.z);
     shadowSession = createShadowSession({
       steps: lastDraft.previous,
-      startPoint: hasPoint ? point : { x: 0, z: 0, yaw: 0 },
+      startPoint: lastDraft.startPoint,
       target: lastDraft.target || null,
       anchor: lastDraft.anchor || { x: 0, z: 0 },
     });
@@ -637,7 +644,19 @@ export function benchBar(readButton, note, currentPoint) {
     if (document.hidden) silence();
   });
   setInterval(() => {
-    if (!bar.hidden) render();
+    if (!bar.hidden) {
+      if (route && lastDraft) {
+        const point = currentPoint();
+        const valid = lastDraft.anchored
+          ? status.armed === false && freshAnchor(point, status, (performance.now() - updated) / 1000)
+          : status.armed !== true && !status.gps && !Number.isFinite(point?.x);
+        if (!valid) {
+          clearDraft();
+          note("Preview cleared · Flight state or GPS reference changed");
+        }
+      }
+      render();
+    }
   }, RENDER_TICK_MS);
 
   return {
