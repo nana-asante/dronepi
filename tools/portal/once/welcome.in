@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Welcome to FarmDrone</title>
+<style>
+body{margin:0;background:#0b1920;color:#f2fcff;font:17px/1.5 system-ui}
+main{max-width:26rem;margin:10vh auto;padding:24px}
+strong{color:#69e6ba;letter-spacing:.14em;font-size:13px}
+h1{line-height:1.1;font-size:36px}
+p{color:#c3d2d9;overflow-wrap:anywhere}
+a{display:block;padding:16px;color:#092024;background:#69e6ba;border-radius:12px;font-weight:700;text-align:center;text-decoration:none}
+</style><main><strong>F450 · LOCAL WI-FI</strong>
+<h1>Welcome to FarmDrone</h1>
+<p>You’re connected to the Pi. This network works without internet access.</p>
+<a href="https://HOSTNAME/#flight">Open the cockpit →</a>
+<p>If this window closes, stay on FarmDrone and open <b>https://HOSTNAME</b> in Safari.</p>
+</main></html>

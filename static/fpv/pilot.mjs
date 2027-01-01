@@ -19,6 +19,10 @@ const SQUARE_TURN_DEGREES = 90;
 
 // A closed grammar: each clause must match in full before the plan can run.
 export const labels = {
+  rotate: "Rotate and recover",
+  motors: "Motor pulse",
+  stabilize: "Stabilize",
+  track: "Track target",
   inspect: "Inspect perimeter",
   goto: "Navigate to",
   w: "Forward",
@@ -41,8 +45,21 @@ export const labels = {
 
 /** Format one parsed maneuver tuple into a human-readable cockpit label. */
 export function describe([key, amount, zCoord, altCoord]) {
+  if (key === "rotate") {
+    return amount.map((v,i)=>v ? [["Pitch forward","Pitch backward"],["Roll left","Roll right"],["Yaw left","Yaw right"]][i][+(v>0)]+" "+Math.abs(v)+"°" : "").filter(Boolean).join(" + ")+" and recover";
+  }
+  if (key === "motors") {
+    const [m1, m2, m3, m4, dur] = amount;
+    return `Motors [${Math.round(m1)}, ${Math.round(m2)}, ${Math.round(m3)}, ${Math.round(m4)}]% for ${Number(dur).toFixed(2)} s`;
+  }
+  if (key === "stabilize") {
+    return `Stabilize ${Number(amount).toFixed(1)} s`;
+  }
   if (key === "inspect") {
     return amount ? "Side " + amount + " of 4" : "Approach perimeter";
+  }
+  if (key === "track") {
+    return `Track (${Number(amount).toFixed(1)}, ${Number(zCoord).toFixed(1)}) at ${Number(altCoord).toFixed(1)} m`;
   }
   if (key === "goto") {
     return `Navigate (${Number(amount).toFixed(1)}, ${Number(zCoord).toFixed(1)}) at ${Number(altCoord).toFixed(1)} m`;

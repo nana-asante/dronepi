@@ -8,7 +8,7 @@ const STICKY_PANEL_KINDS = new Set(["preview", "error", "thinking", "clarify"]);
 const TRANSIENT_PANEL_KINDS = new Set(["hint", "draft"]);
 
 /** Wire live command hint/draft feedback, multi-line paste normalization, and Up/Down history. */
-export function typing(input, { onEdit, onFocus, submit, grounded, question, previewPlan }) {
+export function typing(input, { onEdit, onFocus, submit, grounded, question, goalMode, previewPlan }) {
   const panel = document.createElement("div");
   panel.id = "interpretation";
   panel.hidden = true;
@@ -58,6 +58,10 @@ export function typing(input, { onEdit, onFocus, submit, grounded, question, pre
       return;
     }
 
+    if (goalMode?.()) {
+      show("hint", "Goal agent", "Describe your goal · Start with preview to review first");
+      return;
+    }
     if (!input.value.trim()) {
       const promptExample = grounded()
         ? "Take off to 3 m, turn left 90°, then fly forward 2 m"

@@ -79,9 +79,9 @@ test "$(https -o /dev/null -w '%{http_code}' "https://$host/stream")" = 401
 echo 'HTTPS setup screen and camera protection verified' >&2
 sudo -n /usr/sbin/iw dev wlan0 set power_save off >/dev/null 2>&1 || true
 sudo -n nmcli connection modify FarmDrone wifi.powersave 2 >/dev/null 2>&1 || true
-if test -f "$dns" && grep -q '^address=/captive\.apple\.com/' "$dns"; then
- grep -v '^address=/captive\.apple\.com/' "$dns" > new-dns.conf
- grep -q "^address=/${host//./\\.}/10\.42\.0\.1$" new-dns.conf
+if test -f "$dns" && ! grep -Fxq 'address=/captive.apple.com/10.42.0.1' "$dns"; then
+ cat "$dns" > new-dns.conf
+ printf '\naddress=/captive.apple.com/10.42.0.1\n' >> new-dns.conf
  sudo -n install -m644 new-dns.conf "$dns"
  echo 'RELOAD_AP'
 fi

@@ -70,7 +70,11 @@ export function mountCamera(scene, marker, beam) {
   /** Sync 3D camera, third-person marker, FOV beam frustum, and rotor animation to airframe pose. */
   function align(point, tiltDeg, aspect) {
     rig.position.set(point.x, Math.max(MIN_LENS_ALTITUDE_M, point.alt), point.z);
-    rig.rotation.set(point.pitch * DEG_TO_RAD, -point.yaw * DEG_TO_RAD, -point.roll * DEG_TO_RAD, "YXZ");
+    if (Array.isArray(point.quat) && point.quat.length === 4) {
+      rig.quaternion.set(point.quat[1], point.quat[2], point.quat[3], point.quat[0]);
+    } else {
+      rig.rotation.set(point.pitch * DEG_TO_RAD, -point.yaw * DEG_TO_RAD, -point.roll * DEG_TO_RAD, "YXZ");
+    }
 
     // Use a belly camera for steep ground inspection instead of looking through the frame.
     if (tiltDeg <= BELLY_TILT_THRESHOLD_DEG) lens.position.set(0, -0.055, -0.068);

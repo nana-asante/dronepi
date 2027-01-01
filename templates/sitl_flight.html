@@ -202,6 +202,9 @@
         {% include "camera_controls.html" %}
         <label style="display:block;margin-top:12px" for="goalText">Virtual hangars · coordinates in simulator meters</label>
         <input id="goalText" maxlength="500" style="width:100%;padding:9px;margin:8px 0" value="fly to (20, 4) at 4 m then return home and land">
+        <label>Simulator navigation
+          <select id="navigationMode"><option value="loiter">Loiter</option><option value="auto">AUTO waypoints</option></select>
+        </label>
         <button id="runGoal" class="primary full" disabled>Run goal in SITL</button>
         <button id="stopGoal" class="outline full" hidden>Stop goal and land</button>
         <section id="obstacleTools" hidden>

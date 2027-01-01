@@ -61,6 +61,25 @@ class BenchTest(unittest.TestCase):
         self.assertEqual((packet.command, packet.target_system, packet.target_component), (209, 1, 1))
         self.assertEqual([getattr(packet, f"param{i}") for i in range(1, 8)], [3, 0, 5, 1, 1, 0, 0])
 
+    def test_capture_short_output_change(self):
+        self.beat()
+        def output(at, pwm):
+            msg = self.tx.servo_output_raw_encode(0, 0, pwm, 1097, 1097, 1097, 0, 0, 0, 0)
+            msg.pack(self.tx)
+            self.monitor.accept(msg, at)
+        output(time.monotonic(), 1097)
+        with patch.object(self.monitor.ack, "wait", return_value=False):
+            self.assertIn("error", self.monitor.motor_test(1))
+        t = self.monitor._motor_trace["start"]
+        output(t + .15, 1140)
+        output(t + .6, 1097)
+        output(t + 1.2, 1500)
+        self.assertIsNone(self.monitor.snapshot(t + .8)["motor_observation"])
+        result = self.monitor.snapshot(t + 2)["motor_observation"]
+        self.assertEqual(result, dict(sequence=1, baseline=[1097]*4, samples=2,
+                                      peak=[1140,1097,1097,1097]))
+        self.assertIsNone(self.monitor.snapshot(t + 11)["motor_observation"])
+
     def test_pi_access(self):
         """Verify /api/motor-test rejects bad keys or Origin headers before invoking Telemetry."""
         client = app.app.test_client()

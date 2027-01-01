@@ -1,3 +1,8 @@
+import {sessionMemory,memoryControl} from "./session-memory.mjs";
+import {skillLibrary} from "./skill-memory.mjs";
+import {spatialWatch, createLiveMap, resolveVisualTarget} from "./live-tracks.mjs";
+import {liveScene} from "./live-scene.mjs";
+import {GOAL_TIMEOUT_MS} from "./goal-dialogue.mjs";
 import {
   createShadowSession,
   draft,
@@ -10,14 +15,12 @@ import { observe, observation } from "./vision.mjs";
 import { dialogue } from "./dialogue.js";
 
 const MAX_HEARTBEAT_AGE_SECONDS = 3;
-const WATCH_INITIAL_DELAY_MS = 500;
-const WATCH_INTERVAL_MS = 15000;
 const BENCH_REQUEST_TIMEOUT_MS = 4500;
 const MOTOR_COOLDOWN_MS = 10000;
 const STATUS_STALE_MS = 4000;
 const CAPTURE_TIMEOUT_MS = 10000;
 const REVOKE_URL_DELAY_MS = 30000;
-const PREVIEW_TIMEOUT_MS = 40000;
+const PREVIEW_TIMEOUT_MS = GOAL_TIMEOUT_MS;
 const VISION_TIMEOUT_MS = 45000;
 const RENDER_TICK_MS = 500;
 
@@ -109,9 +112,9 @@ function buildBenchMarkup() {
 
   const motorButtons = QUAD_X.map(
     (motor) => `<button type="button" class="motorBtn" data-motor="${motor.id}" data-seq="${motor.seq}" data-dir="${motor.dir}" disabled>
-  <span class="motorTop"><i class="num">${motor.id}</i><b>${motor.dir} ${motor.arrow}</b></span>
+  <span class="motorTop"><i class="num">${motor.seq}</i><b>${motor.dir} ${motor.arrow}</b></span>
   <span class="motorPos">${motor.pos}</span>
-  <small>OUT${motor.out} · Seq ${motor.seq}</small>
+  <small>Seq ${motor.seq} · OUT${motor.out}</small>
  </button>`,
   ).join("");
 
@@ -122,9 +125,9 @@ function buildBenchMarkup() {
   ${modeOptions}
   <option id="otherModeOption" value="" disabled hidden></option>
  </select>
- <select id="benchAgent" aria-label="Preview mode" title="Goal preview solves takeoff and coordinate routes locally without AI; Strict checks explicit steps">
-  <option value="goal" selected>Goal preview</option>
-  <option value="strict">Strict preview</option>
+ <select id="benchAgent" aria-label="Preview mode" title="Same planner as Simulation. Flight Test rehearses locally.">
+  <option value="goal" selected>Goal agent</option>
+  <option value="strict">Strict steps</option>
  </select>
  <input aria-label="Bench command" placeholder="Preview a goal or route · Ask status · Watch camera" maxlength="1200">
  <button id="benchVoice" aria-pressed="false">Hands-free</button><button id="benchSend">Send</button>
@@ -133,6 +136,14 @@ function buildBenchMarkup() {
  <div id="flightDraft" hidden><div class="draftActions"><button id="rehearseDraft" type="button" hidden>▶ Shadow loop</button><button id="clearDraft" type="button">Clear</button></div><b>LOCAL PREVIEW · NOT SENT</b><p></p><small></small></div>
  <div id="benchInfo" hidden><b>Bench only · 5% for 1 second</b>
  <p>Remove every propeller. Secure the frame and keep clear. The controller temporarily arms motor outputs and may suspend failsafes. Have a power disconnect ready.</p>
+ <label>ArduPilot test sequence
+  <select id="sequence">
+    <option value="">Choose a sequence</option>
+    ${[...QUAD_X].sort((a,b) => a.seq-b.seq).map(m =>
+      `<option value="${m.seq}">${m.seq} · ${m.pos} · OUT${m.out}</option>`).join("")}
+  </select>
+ </label>
+ <button type="button" id="pulse" disabled>Test selected sequence</button>
  <div class="motorX">
  <svg aria-hidden="true" class="frameX" viewBox="0 0 240 160">
   <line x1="56" y1="38" x2="184" y2="122"/>
@@ -162,6 +173,8 @@ export function benchBar(readButton, note, currentPoint) {
   const find = (selector) => bar.querySelector(selector);
   const input = find("input");
   const lock = find("#motorLock");
+  const sequence = find("#sequence");
+  const pulse = find("#pulse");
   const modeSelect = find("#modeSelect");
   const agentSelect = find("#benchAgent");
   const otherModeOption = find("#otherModeOption");
@@ -180,15 +193,66 @@ export function benchBar(readButton, note, currentPoint) {
   let capturing = false;
   let session = 0;
   let context = {};
+  const journal=sessionMemory("flight");
+  const learnedSkills = skillLibrary();
+  learnedSkills.sync();
+  const liveMap = createLiveMap();
+  mic.before(memoryControl(journal,()=>{context={};},()=>{learnedSkills.clear();liveMap.clear();},learnedSkills));
   let controller = null;
   let route = null;
   let shadowSession = null;
   let shadowSnapshot = null;
   let lastDraft = null;
   let watching = false;
-  let watchTimer = null;
+  const camera=document.querySelector("#cam img");
+  const spatial=spatialWatch(camera);
+  setInterval(()=>{
+    const active = !bar.hidden && !document.hidden && watching;
+    spatial.tick(active);
+    if (active) {
+      const pt = currentPoint();
+      if (Number.isFinite(pt?.x) && Number.isFinite(pt?.z)) {
+        liveMap.update(
+          spatial.objects(),
+          { x: pt.x, z: pt.z, yaw: pt.yaw ?? 0, alt: Number.isFinite(pt.alt) ? pt.alt : 0 },
+          Date.now(),
+          status?.telemetry?.rangefinder_m ?? null,
+        );
+        if (shadowSession?.snapshot().running && lastDraft?.trackLabel) {
+          const updatedTarget = resolveVisualTarget(liveMap.entries(), lastDraft.trackLabel);
+          if (updatedTarget?.block) {
+            shadowSession.updateTrackTarget(updatedTarget.block[0], updatedTarget.block[1]);
+          }
+        }
+      }
+    }
+  },150);
+  const caption=document.createElement("div");
+  caption.id="scene-caption";
+  caption.hidden=true;
+  camera.parentElement.append(caption);
+  const vision=liveScene({camera,read:source=>observe(source,AbortSignal.timeout(VISION_TIMEOUT_MS))});
+  function captureLiveFrame() {
+    if (!camera || camera.hidden || !camera.complete || !camera.naturalWidth || !camera.naturalHeight) return "";
+    try {
+      const c = document.createElement("canvas");
+      c.width = Math.min(320, camera.naturalWidth);
+      c.height = Math.round((camera.naturalHeight * c.width) / camera.naturalWidth);
+      c.getContext("2d").drawImage(camera, 0, 0, c.width, c.height);
+      const url = c.toDataURL("image/jpeg", 0.72);
+      return url.startsWith("data:image/jpeg;base64,") ? url.slice("data:image/jpeg;base64,".length) : "";
+    } catch {
+      return "";
+    }
+  }
+  function startWatching(){
+    watching=true;
+    watch.textContent="End watch";
+  }
   let nextTestAt = 0;
   let motorSending = false;
+  let pendingSequence = null;
+  let checkHeartbeatUntil = 0;
   let modeSending = false;
 
   const linkState = () => connection(status, (performance.now() - updated) / 1000);
@@ -218,23 +282,9 @@ export function benchBar(readButton, note, currentPoint) {
   /** Stop periodic camera frame descriptions and reset the watch button label. */
   function stopWatching() {
     watching = false;
-    clearTimeout(watchTimer);
-    watch.textContent = "Watch camera";
-  }
-
-  /** Poll camera vision periodically while watch mode remains active on the current session. */
-  async function scanCamera() {
-    const generation = session;
-    if (!watching || bar.hidden) return;
-
-    const answer = await respond("what do you see?");
-    if (!watching || generation !== session) return;
-
-    if (!answer || photo.disabled) {
-      stopWatching();
-      return;
-    }
-    watchTimer = setTimeout(scanCamera, WATCH_INTERVAL_MS);
+    vision.clear();
+    caption.hidden=true;
+    watch.textContent="Watch camera";
   }
 
   /** Return an explanation blocking flight mode changes, or empty string when safe to switch. */
@@ -323,10 +373,11 @@ export function benchBar(readButton, note, currentPoint) {
     if (bar.hidden || info.hidden || motorBlockReason()) return;
 
     const promptText =
-      `All propellers removed, frame secured and area clear? Test Motor ${motor.id} ` +
+      `All propellers removed, frame secured and area clear? Test sequence ${motor.seq} ` +
       `(${motor.pos} · ${motor.dir}, APM OUT${motor.out}) at 5% for one second now?`;
     if (!confirm(promptText) || info.hidden || bar.hidden) return;
 
+    pendingSequence = null;
     motorSending = true;
     motorButtons.forEach((button) =>
       button.classList.toggle("active", Number(button.dataset.motor) === motor.id),
@@ -346,8 +397,13 @@ export function benchBar(readButton, note, currentPoint) {
         redirect: "error",
       });
       const result = await response.json();
-      find("#outcome").textContent =
-        `Motor ${motor.id} (${motor.pos}) · ${result.error || result.message}`;
+      const accepted = response.ok && result.message && !result.error;
+      if (accepted) pendingSequence = motor.seq;
+      checkHeartbeatUntil = accepted ? performance.now() + 15000 : 0;
+      const outcome = accepted
+        ? "Controller acknowledged. Rotation unverified. If stationary, disconnect motor power and inspect."
+        : result.error || "No acknowledgement. Verify stop.";
+      find("#outcome").textContent = `Sequence ${motor.seq} (${motor.pos}) · ${outcome}`;
     } catch {
       find("#outcome").textContent =
         "Response lost. Disconnect motor power and verify stop.";
@@ -360,7 +416,30 @@ export function benchBar(readButton, note, currentPoint) {
 
   /** Refresh toolbar buttons, mode selector, readiness labels, and map preview validity. */
   function render() {
+    if (performance.now() < checkHeartbeatUntil && status.flight_controller !== true) {
+      checkHeartbeatUntil = 0;
+      pendingSequence = null;
+      find("#outcome").textContent =
+        "Controller link lost after acknowledgement. Disconnect motor power and verify stop.";
+    }
+    const observed = status.motor_observation;
+    if (pendingSequence && observed?.sequence === pendingSequence && Array.isArray(observed.peak)) {
+      const values = list => list?.map(v => v ?? "—").join(" / ") || "unavailable";
+      find("#outcome").textContent += observed.samples
+        ? ` Reported OUT1–4 (µs) · before ${values(observed.baseline)} · peak ${values(observed.peak)} · ${observed.samples} samples.`
+        : " No output samples during test.";
+      const output = QUAD_X.find(m => m.seq === pendingSequence)?.out;
+      const before = observed.baseline?.[output-1], peak = observed.peak[output-1];
+      const measured = Number.isFinite(before) && Number.isFinite(peak)
+        ? "OUT" + output + " · baseline " + before + " µs · peak " + peak + " µs"
+        : "No baseline and peak pair available";
+      if (!(performance.now() < checkHeartbeatUntil && status.flight_controller !== true))
+        note("Sequence " + pendingSequence + " · " + measured + " · Rotation unverified");
+      pendingSequence = null;
+    }
     const block = motorBlockReason();
+    pulse.disabled = Boolean(block) || !sequence.value;
+    sequence.disabled = motorSending;
     for (const button of motorButtons) button.disabled = Boolean(block);
     find("#availability").textContent = block;
     syncModeSelect();
@@ -432,14 +511,25 @@ export function benchBar(readButton, note, currentPoint) {
     card.querySelector("small").textContent = "";
 
     try {
+      const observation={...vision.forGoal(), spatial:spatial.describe};
+      const obsPose = { x: hasPoint ? point.x : 0, z: hasPoint ? point.z : 0, yaw: Number.isFinite(point?.yaw) ? point.yaw : 0, alt: altitude };
+      liveMap.update(spatial.objects(), obsPose, Date.now(), status?.telemetry?.rangefinder_m ?? null);
+      const liveBlocks = liveMap.blocks();
+      if(task.signal.aborted || session!==id) return;
       const result = await draft(
         text,
         {
           ...context,
           altitude,
-          x: hasPoint ? point.x : 0,
-          z: hasPoint ? point.z : 0,
-          yaw: Number.isFinite(point?.yaw) ? point.yaw : 0,
+          x: obsPose.x,
+          z: obsPose.z,
+          yaw: obsPose.yaw,
+          blocks: liveBlocks,
+          liveTargets: liveMap.entries(),
+          status,
+          snapshot: captureLiveFrame(),
+          skills: learnedSkills,
+          modelGoal: true, observation,journal,
           goalAgent: agentSelect.value === "goal",
         },
         AbortSignal.any([task.signal, AbortSignal.timeout(PREVIEW_TIMEOUT_MS)]),
@@ -447,6 +537,15 @@ export function benchBar(readButton, note, currentPoint) {
       if (task.signal.aborted || session !== id) return;
 
       context = result;
+      if (result.reply) {
+        card.querySelector("p").textContent=result.reply;
+        return result.reply;
+      }
+      if (result.question) {
+        card.querySelector("p").textContent = result.question;
+        card.querySelector("small").textContent = "Speak or type your answer · Clear to start over";
+        return result.question;
+      }
       const draftPoint = currentPoint();
       const plot = result.previous
         ? overlay(result.previous, draftPoint, status, ageSeconds(), result.anchor)
@@ -469,7 +568,7 @@ export function benchBar(readButton, note, currentPoint) {
 
       const bannerNotes = result.notes?.length ? ` · ${result.notes.join(" + ")}` : "";
       card.querySelector("b").textContent = `LOCAL PREVIEW${bannerNotes} · NOT SENT · Terrain and obstacles unchecked`;
-      card.querySelector("p").textContent = result.summary;
+      card.querySelector("p").textContent = result.reasoning ? `${result.reasoning} — ${result.summary}` : result.summary;
       card.querySelector("small").textContent = plot.path
         ? plot.reason
         : fallbackPath
@@ -499,6 +598,7 @@ export function benchBar(readButton, note, currentPoint) {
       startPoint: lastDraft.startPoint,
       target: lastDraft.target || null,
       anchor: lastDraft.anchor || { x: 0, z: 0 },
+      blocks: liveMap.blocks(),
     });
     shadowSnapshot = shadowSession.snapshot();
     rehearseBtn.textContent = "■ Stop shadow";
@@ -516,7 +616,8 @@ export function benchBar(readButton, note, currentPoint) {
 
     note("Checking the camera on this Mac…");
     try {
-      return (await observe(camera, AbortSignal.timeout(VISION_TIMEOUT_MS))).description;
+      const sighting=vision.snapshot() || await vision.sample();
+      return [sighting?.description,spatial.describe()].filter(Boolean).join(" ") || "No fresh camera observation.";
     } catch {
       return "Could not interpret the camera frame.";
     }
@@ -541,12 +642,8 @@ export function benchBar(readButton, note, currentPoint) {
           answer = "Camera unavailable.";
           break;
         }
-        if (!watching) {
-          watching = true;
-          watch.textContent = "End watch";
-          watchTimer = setTimeout(scanCamera, WATCH_INITIAL_DELAY_MS);
-        }
-        answer = "Checking camera frames every 15 seconds after each analysis. Say stop watching to finish.";
+        startWatching();
+        answer = "Monitoring camera frames locally. Say stop watching to finish.";
         break;
       case "preview":
         answer = await handlePreview(text, id);
@@ -574,10 +671,12 @@ export function benchBar(readButton, note, currentPoint) {
         answer = "Ask for status, say watch camera, or describe a route for a local preview.";
         break;
       default:
-        answer = "No command sent. Use the bench button for motor tests. Try status, read controller or take a photo.";
+        answer = /run plan|execute/i.test(text)
+          ? "The Pi has no flight path executor. Only local rehearsal is available. No command sent."
+          : "No command sent. Use the bench button for motor tests. Try status, read controller or take a photo.";
     }
 
-    if (!bar.hidden && id === session) note(answer);
+    if (!bar.hidden && id === session) {journal.add(text,answer,"flight");note(answer);}
     return answer;
   }
 
@@ -592,17 +691,20 @@ export function benchBar(readButton, note, currentPoint) {
   }
 
   /** Silence voice, clear drafts, and collapse the motor test drawer when hiding/blurring. */
-  function silence() {
-    stopWatching();
+  function silence(keepVision=false) {
+    if (!keepVision) stopWatching();
     clearDraft();
     voice.close();
     info.hidden = true;
+    sequence.value = "";
     lock.setAttribute("aria-expanded", "false");
   }
 
   find("#clearDraft").onclick = clearDraft;
   rehearseBtn.onclick = toggleShadowRehearsal;
   agentSelect.onchange = () => {
+    const peer = document.querySelector("#agent");
+    if (peer) peer.value = agentSelect.value;
     clearDraft();
     note(
       agentSelect.value === "goal"
@@ -613,6 +715,11 @@ export function benchBar(readButton, note, currentPoint) {
   };
   watch.onclick = () => (watching ? stopWatching() : respond("watch camera"));
   modeSelect.onchange = submitModeChange;
+  sequence.onchange = render;
+  pulse.onclick = () => {
+    const spec = QUAD_X.find(m => m.seq === Number(sequence.value));
+    if (spec) runMotorTest(spec);
+  };
   for (const button of motorButtons) {
     const spec = QUAD_X.find((motor) => motor.id === Number(button.dataset.motor));
     button.onclick = () => runMotorTest(spec);
@@ -636,15 +743,26 @@ export function benchBar(readButton, note, currentPoint) {
     lock.setAttribute("aria-expanded", String(!info.hidden));
   };
 
-  window.addEventListener("blur", silence);
+  window.addEventListener("blur", () => silence(true));
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !bar.hidden) silence();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) silence();
+    if (document.hidden) {
+      silence(true);
+      vision.clear();
+      caption.hidden=true;
+    }
   });
   setInterval(() => {
     if (!bar.hidden) {
+      if (watching && !document.hidden) {
+        const view=vision.update(false);
+        const scene=spatial.describe();
+        caption.hidden=false;
+        caption.textContent=scene || (view.stale?"Vision · waiting for matched objects":view.text);
+        caption.dataset.stale=String(!scene && view.stale);
+      }
       if (route && lastDraft) {
         const point = currentPoint();
         const valid = lastDraft.anchored
@@ -676,7 +794,11 @@ export function benchBar(readButton, note, currentPoint) {
       if (!wasRunning) return false;
 
       shadowSnapshot = shadowSession.tick(dt);
-      card.querySelector("small").textContent = shadowSnapshot.note;
+      card.querySelector("small").textContent = shadowSnapshot.running
+        ? "Shadow only · " + shadowSnapshot.alt.toFixed(1) + " m · pitch " +
+          Math.round(shadowSnapshot.pitch) + "° · roll " + Math.round(shadowSnapshot.roll) +
+          "° · heading " + Math.round(shadowSnapshot.yaw) + "°"
+        : shadowSnapshot.note;
       if (!shadowSnapshot.running) {
         rehearseBtn.textContent = "▶ Shadow loop";
         rehearseBtn.setAttribute("aria-pressed", "false");
@@ -687,6 +809,7 @@ export function benchBar(readButton, note, currentPoint) {
       session++;
       silence();
       bar.hidden = !visible;
+      if(visible && agentSelect.value==="goal") startWatching();
       status = {};
       input.value = "";
       render();

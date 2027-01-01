@@ -7,6 +7,7 @@ import {
   replayCsv,
   readSample,
   simulationMode,
+  meanTrackDeviation,
 } from "./static/fpv/telemetry.mjs";
 import { indexAtOrBefore } from "./static/fpv/timeline.mjs";
 
@@ -74,4 +75,11 @@ test("timeline selects the last matching sample, including duplicate timestamps"
     [0, 1, 2, 3, 4, 5].map((t) => indexAtOrBefore(points, t)),
     [-1, 0, 2, 2, 3, 3],
   );
+});
+
+test("meanTrackDeviation measures planned vs actual horizontal path error", () => {
+  const planned = [{ x: 0, z: 0 }, { x: 10, z: 0 }];
+  const actual = [{ x: 0, z: 1.5 }, { x: 10, z: -0.5 }];
+  assert.equal(meanTrackDeviation(actual, planned), 1);
+  assert.equal(meanTrackDeviation([], planned), null);
 });

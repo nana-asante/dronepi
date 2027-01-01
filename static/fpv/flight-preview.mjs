@@ -1,3 +1,4 @@
+import {flightGoal, flightRequest} from "./goal-dialogue.mjs";
 import {
   createSupervisor,
   resolveGoalCommand,
@@ -6,7 +7,8 @@ import {
 import { modeName as modeNameLabel } from "./drift.mjs";
 import { interpret, parseFlight, planText } from "./conversation.mjs";
 import { brake, onPad, physics, physicsHz, predict } from "./dynamics.mjs";
-import { launch } from "./navigation.mjs";
+import { launch, altitudeLimit, horizontalLimit } from "./navigation.mjs";
+import { resolveVisualTarget } from "./live-tracks.mjs";
 import { labels } from "./pilot.mjs";
 import { continuous, inspection } from "./vision.mjs";
 
@@ -34,14 +36,32 @@ function rebaseSteps(steps, anchor = { x: 0, z: 0 }, localOrigin = launch) {
   const ax = anchor?.x ?? 0;
   const az = anchor?.z ?? 0;
   return steps.map((step) => {
-    if (step[0] !== "goto") return step.slice();
-    return [
-      "goto",
-      Number((localOrigin.x + (step[1] - ax)).toFixed(3)),
-      Number((localOrigin.z + (step[2] - az)).toFixed(3)),
-      ...step.slice(3),
-    ];
+    const copy = step.slice();
+    const index = step[0] === "goto" || step[0] === "track" ? 1 : step[0] === "inspect" ? 2 : 0;
+    if (index) for (const i of [index, ...(step[0] === "track" ? [] : [4])]) {
+      if (!Number.isFinite(step[i]) || !Number.isFinite(step[i+1])) continue;
+      copy[i] = Number((localOrigin.x + step[i] - ax).toFixed(3));
+      copy[i+1] = Number((localOrigin.z + step[i+1] - az).toFixed(3));
+    }
+    return copy;
   });
+}
+
+/** Check hardware telemetry battery/geofence limits and return safety advisory notes. */
+export function evaluateSafetyGates(status, prediction, anchor = { x: 0, z: 0 }) {
+  const warnings = [];
+  const tel = status?.telemetry || {};
+  const pct = tel.battery_pct;
+  const volts = tel.voltage_v ?? tel.battery2_v;
+  if (Number.isFinite(pct) && pct < 25) warnings.push(`Low battery (${Math.round(pct)}%)`);
+  if (Number.isFinite(volts) && volts > 0 && volts < 10.8) warnings.push(`Low voltage (${volts.toFixed(1)} V)`);
+  if (prediction?.end) {
+    const alt = prediction.end.alt;
+    const dist = Math.hypot((prediction.end.x ?? 0) - launch.x, (prediction.end.z ?? 0) - launch.z);
+    if (alt > altitudeLimit) warnings.push(`Exceeds ${altitudeLimit} m ceiling`);
+    if (dist > horizontalLimit) warnings.push(`Exceeds ${horizontalLimit} m radius`);
+  }
+  return warnings;
 }
 
 /** Format a spoken/textual summary of flight state, Loiter watch, telemetry, and GPS distance. */
@@ -96,14 +116,14 @@ export function report(status, point, elapsed) {
 
 /** Parse, goal-solve, or locally translate a Flight test route request without sending commands to the drone. */
 export async function draft(text, context, signal) {
-  const request = text.trim().replace(/^(?:preview|plan)[:,]? +/i, "");
+  const request = flightRequest(text).text;
   if (!request || request.length > MAX_REQUEST_CHARS || FORBIDDEN_LIVE_TERMS.test(request)) {
     throw Error(
       "No command sent. Flight test cannot arm, run motor tests or execute plans.",
     );
   }
 
-  if (/\b(?:home|rtl|come back)\b/i.test(request)) {
+  if (!(context.modelGoal && context.goalAgent !== false) && /\b(?:home|rtl|come back)\b/i.test(request)) {
     throw Error("Controller home coordinates unavailable. No command sent.");
   }
   const goalAgent = context.goalAgent !== false;
@@ -113,6 +133,61 @@ export async function draft(text, context, signal) {
   };
   const yaw = Number.isFinite(context.yaw) ? context.yaw : 0;
   const altitude = Number.isFinite(context.altitude) ? Math.max(0, context.altitude) : 0;
+
+  const rawBlocks = Array.isArray(context.blocks) ? context.blocks : [];
+  const padOrigin = onPad();
+  const blocks = rawBlocks.map(([cx, cz, hw, hd, h]) => [
+    cx - anchor.x + padOrigin.x,
+    cz - anchor.z + padOrigin.z,
+    hw,
+    hd,
+    h,
+  ]);
+  if (goalAgent && Array.isArray(context.liveTargets) && context.liveTargets.length &&
+      /\b(?:track|follow|face|approach|fly to|go to|head to)\b/i.test(request)) {
+    const targetObj = resolveVisualTarget(context.liveTargets, request);
+    if (targetObj?.block) {
+      const [cx, cz] = targetObj.block;
+      const altTarget = Math.max(3, altitude || 3);
+      const steps = [];
+      if (!altitude) steps.push(["takeoff", altTarget]);
+      steps.push(["track", cx, cz, altTarget, 5]);
+      const localCheck = predict({ ...onPad(), alt: altitude, yaw }, rebaseSteps(steps, anchor, onPad()), blocks);
+      const gateNotes = evaluateSafetyGates(context.status, localCheck, anchor);
+      return {
+        previous: steps,
+        anchor,
+        notes: [`Track ${targetObj.label}`, ...gateNotes],
+        trackLabel: targetObj.label,
+        summary: `Track ${targetObj.label} (${Math.round(targetObj.meters)} m)`,
+        last: "track",
+        seconds: localCheck.seconds,
+      };
+    }
+  }
+
+  if (goalAgent && context.modelGoal) {
+    const state = { ...onPad(), alt: altitude, yaw, angle:yaw };
+    const result = await flightGoal(text, {
+      state,
+      blocks,
+      live: true,
+      memory: context.memory || context.dialogue,
+      signal,
+      anchor,
+      last: context.last,
+      journal: context.journal,
+      observation: context.observation,
+      snapshot: context.snapshot,
+      skills: context.skills,
+    });
+    if (result.reply || result.question) return {...result, summary:result.reply || result.question};
+    const previous = rebaseSteps(result.steps, state, anchor);
+    const pred = predict(state, rebaseSteps(previous, anchor, state), blocks);
+    const gateNotes = evaluateSafetyGates(context.status, pred, anchor);
+    return {previous, anchor, memory:result.memory, dialogue:result.dialogue, notes:[...(result.notes || []), ...gateNotes],
+      reasoning:result.reasoning, summary:result.summary, last:result.last, seconds:result.forecast.seconds};
+  }
 
   // Defer real building perimeter inspections to Simulation since live camera frames lack building bounds.
   const mission = inspection(request);
@@ -140,7 +215,7 @@ export async function draft(text, context, signal) {
       const resolved = resolveGoalCommand(
         request,
         { ...onPad(), alt: altitude, yaw },
-        [],
+        blocks,
         [],
         (cmd) => parseFlight(cmd, altitude, context.last),
         { relativeAnchor: anchor },
@@ -166,7 +241,7 @@ export async function draft(text, context, signal) {
         const solved = solvePlanPrerequisites(
           result.steps,
           { ...onPad(), alt: altitude, yaw },
-          [],
+          blocks,
         );
         steps = solved.steps;
         notes = solved.notes;
@@ -177,17 +252,19 @@ export async function draft(text, context, signal) {
   }
 
   if (steps.some(([key]) => key === "home")) throw Error("Controller home coordinates unavailable.");
+  let strictCheck;
   {
     // Validate goal and strict plans in the same frame used for rehearsal.
     const strictStart = { ...onPad(), alt: altitude, yaw };
-    predict(strictStart, rebaseSteps(steps, anchor, strictStart), []);
+    strictCheck = predict(strictStart, rebaseSteps(steps, anchor, strictStart), blocks);
   }
+  const gateNotes = evaluateSafetyGates(context.status, strictCheck, anchor);
 
   const previous = structuredClone(steps);
   const summary = planText(previous);
   return {
     summary,
-    notes,
+    notes: [...notes, ...gateNotes],
     target,
     anchor,
     previous,
@@ -262,7 +339,7 @@ export function localPreviewPath(steps, anchor = { x: 0, z: 0 }, yaw = 0) {
 }
 
 /** Create an isolated closed-loop shadow simulation session for preview-only Flight test rehearsal. */
-export function createShadowSession({ steps, startPoint, target = null, anchor = { x: 0, z: 0 }, wind = 0 }) {
+export function createShadowSession({ steps, startPoint, target = null, anchor = { x: 0, z: 0 }, wind = 0, blocks = [] }) {
   if (steps.some(([key]) => key === "home")) throw Error("Controller home coordinates unavailable.");
   const anchorX = Number.isFinite(startPoint?.x) ? startPoint.x : anchor.x ?? 0;
   const anchorZ = Number.isFinite(startPoint?.z) ? startPoint.z : anchor.z ?? 0;
@@ -273,6 +350,13 @@ export function createShadowSession({ steps, startPoint, target = null, anchor =
   };
   const startLocal = { x: simState.x, z: simState.z };
   const queue = rebaseSteps(steps, {x:anchorX, z:anchorZ}, startLocal);
+  const localBlocks = (Array.isArray(blocks) ? blocks : []).map(([cx, cz, hw, hd, h]) => [
+    cx - anchorX + startLocal.x,
+    cz - anchorZ + startLocal.z,
+    hw,
+    hd,
+    h,
+  ]);
   const localTarget = target
     ? {
         x: startLocal.x + (target.x - anchorX),
@@ -302,6 +386,8 @@ export function createShadowSession({ steps, startPoint, target = null, anchor =
         z: world.z,
         alt: simState.alt,
         yaw: simState.yaw,
+        pitch: simState.pitch,
+        roll: simState.roll,
         armed: simState.armed,
         speed: simState.speed,
         running,
@@ -317,12 +403,12 @@ export function createShadowSession({ steps, startPoint, target = null, anchor =
 
       let remaining = Math.max(0, dt);
       try {
-        const loopNote = supervisor.tick(simState, queue, [], remaining);
+        const loopNote = supervisor.tick(simState, queue, localBlocks, remaining);
         if (loopNote) noteText = loopNote;
 
         while (remaining > 1e-9 && queue.length) {
           const stepDt = Math.min(remaining, 1 / physicsHz);
-          const finishedStep = physics(simState, stepDt, new Set(), queue, [], { wind });
+          const finishedStep = physics(simState, stepDt, new Set(), queue, localBlocks, { wind });
           tickCount++;
 
           if (tickCount % SHADOW_SAMPLE_STEP === 0 || finishedStep) {
@@ -356,6 +442,16 @@ export function createShadowSession({ steps, startPoint, target = null, anchor =
       }
 
       return this.snapshot();
+    },
+
+    /** Dynamically update an active visual-tracking target's world coordinates mid-flight. */
+    updateTrackTarget(cx, cz) {
+      if (!running || !queue.length || queue[0][0] !== "track") return false;
+      if (!Number.isFinite(cx) || !Number.isFinite(cz)) return false;
+      queue[0][1] = Number((startLocal.x + cx - anchorX).toFixed(3));
+      queue[0][2] = Number((startLocal.z + cz - anchorZ).toFixed(3));
+      if (simState.goal?.step === queue[0]) simState.goal = null;
+      return true;
     },
 
     /** Halt shadow rehearsal immediately without touching the real drone. */

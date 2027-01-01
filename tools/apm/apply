@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+site="$HOME/.local/share/dronepi/wireless/bundle/site"
+py="$HOME/.local/share/dronepi/current/.venv/bin/python"
+export PYTHONPATH="$site:$HOME/.local/share/dronepi/wireless/lib"
+test "$(systemctl show farmdashboard -p WorkingDirectory --value)" = "$(realpath "$site")"
+test -f "$site/telemetry.py" && test ! -L "$site/telemetry.py" || exit 1
+test -w "$site"
+sha256sum -c SHA256SUMS
+"$py" -B -c 'import telemetry, serial, pymavlink, pathlib; assert pathlib.Path(telemetry.__file__).resolve()==pathlib.Path("telemetry.py").resolve(); assert telemetry.Telemetry().snapshot()["armed"] is None'
+echo "Pi preflight"
+"$py" -B probe.py before
+if ! sudo -n -v 2>/dev/null; then
+    sudo -S -p '' -v
+fi
+journalctl -u farmdashboard --since '24 hours ago' --no-pager -n 2000 2>/dev/null | grep -Ei 'Telemetry unavailable|serialexception|ttyACM|no acknowledgement' |tail -15 || true
+journalctl -k --since '24 hours ago' --no-pager 2>/dev/null | grep -Ei 'ttyACM|under.?voltage|usb .*disconnect|usb .*reset' |tail -20 || true
+if command -v vcgencmd >/dev/null; then vcgencmd get_throttled || true; fi
+if ! cmp -s telemetry.py "$site/telemetry.py"; then
+    cp -p "$site/telemetry.py" telemetry.previous
+    echo "Backup $PWD/telemetry.previous"
+    "$py" -B probe.py before
+    stage=$(mktemp "$site/.telemetry.XXXXXXXX")
+    install -m644 telemetry.py "$stage"
+    revert() {
+        trap - EXIT HUP INT TERM
+        echo "Rolling back telemetry" >&2
+        cp -p telemetry.previous "$stage"
+        mv -f "$stage" "$site/telemetry.py"
+        sudo -n systemctl restart farmdashboard
+        exit 1
+    }
+    trap revert EXIT HUP INT TERM
+    mv -f "$stage" "$site/telemetry.py"
+    sudo -n systemctl restart farmdashboard
+    "$py" -B probe.py after
+    cmp telemetry.py "$site/telemetry.py"
+    trap - EXIT HUP INT TERM
+fi
+echo "APM_UPDATE_VERIFIED"
+"$py" -B probe.py inspect || echo 'Parameter data unavailable'

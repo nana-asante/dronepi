@@ -65,3 +65,26 @@ export function readSample(aircraft, status, elapsed) {
     throttle: aircraft.throttle ?? throttle,
   };
 }
+
+/** Compute mean nearest-point horizontal path deviation (m) between logged samples and a planned trajectory. */
+export function meanTrackDeviation(samples = [], planned = []) {
+  if (!Array.isArray(samples) || !Array.isArray(planned) || !samples.length || !planned.length) {
+    return null;
+  }
+  let total = 0;
+  let count = 0;
+  for (const s of samples) {
+    if (!Number.isFinite(s?.x) || !Number.isFinite(s?.z)) continue;
+    let best = Infinity;
+    for (const p of planned) {
+      if (!Number.isFinite(p?.x) || !Number.isFinite(p?.z)) continue;
+      const d = Math.hypot(s.x - p.x, s.z - p.z);
+      if (d < best) best = d;
+    }
+    if (Number.isFinite(best)) {
+      total += best;
+      count++;
+    }
+  }
+  return count ? total / count : null;
+}

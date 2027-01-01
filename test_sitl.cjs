@@ -11,7 +11,14 @@ const assert = require("node:assert/strict");
       errors.push(e.message);
     });
     await page.goto("http://127.0.0.1:18745/");
-    await page.waitForSelector("#runGoal:enabled", { timeout: 60000 });
+    await page.waitForSelector("#runGoal:enabled, #reconnect:visible", {timeout: 60000});
+    if (await page.isVisible("#reconnect")) {
+      console.log("Initial connection closed", await page.textContent("#phase"));
+      await page.click("#reconnect");
+    }
+    await page.waitForSelector("#runGoal:enabled", {timeout: 30000});
+    const auto = process.env.SITL_MODE === "auto";
+    if (auto) await page.selectOption("#navigationMode", "auto");
     const commands = process.argv.slice(2);
     if (commands[0] === "--interrupt") {
       await page.fill("#goalText", "fly to (-12, -8) at 3 m");
@@ -57,19 +64,20 @@ const assert = require("node:assert/strict");
       await page.waitForSelector("#runGoal:enabled", { timeout: 30000 });
       await page.fill("#goalText", command);
       await page.click("#runGoal");
-      let status,
+      let autoSeen=false, status,
         peak = 0,
         range = 0;
       for (let i = 0; i < 600; i++) {
         await page.waitForTimeout(500);
         const s = await page.evaluate(() => ({
           label: document.querySelector("#goalState").textContent,
-          phase: info.phase,
+          mode: info.mode, seq: info.mission_seq, phase: info.phase,
           xyz: info.xyz,
           yaw: info.yaw,
           armed: info.armed,
         }));
         status = s;
+        if (s.mode===3 && s.seq>=1) autoSeen=true;
         peak = Math.max(peak, s.xyz[2]);
         range = Math.max(range, Math.hypot(...s.xyz.slice(0, 2)));
         if (i % 6 === 0)
@@ -83,6 +91,7 @@ const assert = require("node:assert/strict");
       }
       console.log(command, status, { peak, range });
       assert.match(status.label, /^Complete/);
+      if(auto) assert.ok(autoSeen && range>2, "AUTO must reach a waypoint");
       assert.ok(peak > 1.5);
       if (command.includes("return home") && command.endsWith("land"))
         assert.ok(Math.hypot(...status.xyz.slice(0, 2)) <= 1);

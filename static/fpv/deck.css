@@ -731,3 +731,28 @@ footer input[aria-invalid="true"] {
   background: #701b12;
   color: white;
 }
+
+#sightings, #scene-caption {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  color: #effffb;
+  font: 600 11px/1.35 system-ui;
+}
+#sightings { inset: 0; overflow: hidden; }
+#sightings span, #scene-caption {
+  background: #081718de;
+  border: 1px solid #7cead783;
+  border-radius: 5px;
+  padding: 3px 6px;
+}
+#sightings span { position: absolute; transform: translate(-50%,-50%); white-space: nowrap; }
+#scene-caption { top: 9px; left: 9px; max-width: calc(100% - 18px); }
+#scene-caption[data-stale=true] { color: #ffcf82; border-color: #ffcf8277; }
+.liveBoxes { position:absolute; inset:0; pointer-events:none; overflow:hidden; z-index:2 }
+.liveBoxes span { position:absolute; border:1px solid #63ffda; color:white; font:600 12px monospace; text-shadow:0 1px 3px black; white-space:nowrap; }
+.rangePanel { position:absolute; bottom:9px; right:9px; max-width:min(340px,95%); z-index:6; background:#091518ec; border:1px solid #52726c; border-radius:6px; font:13px/1.4 system-ui; color:white; padding:6px 9px }
+.rangePanel summary { cursor:pointer; color:#8ffbdd }
+.rangePanel input { width:80px; margin:5px 3px 0 0 }
+.rangePanel button { font-size:13px; padding:4px; margin:2px }
+.rangePanel p { margin:0; color:#ffcf82 }

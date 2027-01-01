@@ -6,6 +6,7 @@ import {
   segmentIsClear,
 } from "./fpv/agent.mjs";
 import { onPad, predict } from "./fpv/dynamics.mjs";
+import { flightGoal } from "./fpv/goal-dialogue.mjs";
 import { launch } from "./fpv/navigation.mjs";
 import { parse } from "./fpv/pilot.mjs";
 
@@ -44,6 +45,84 @@ export function compileGoal(text, yaw) {
   });
 }
 
+/** Compile natural-language or model-assisted goals into verified SITL Loiter waypoints. */
+export async function compileNaturalGoal(text, yaw, options = {}) {
+  try {
+    return { mission: compileGoal(text, yaw), summary: text.trim() };
+  } catch (localError) {
+    const hardError = /outside ±|obstructed|boundary|Use one flight|Use at least 2 m|Check goal and heading/i.test(
+      localError.message,
+    );
+    if (hardError || options.useModel === false) throw localError;
+  }
+
+  const startPose = { ...onPad(), yaw };
+  const result = await flightGoal(text, {
+    state: startPose,
+    blocks: hangars,
+    visible: options.visible || [],
+    skills: options.skills,
+    signal: options.signal,
+  });
+  if (result.question || result.reply) {
+    throw Error(result.question || result.reply);
+  }
+  if (result.steps.some(([k]) => k === "motors" || k === "stabilize" || k === "rotate")) {
+    if (!options.allowAcro) {
+      throw Error("SITL Loiter sandbox flies navigation waypoints; rehearse aerobatic motor plans in Simulation or Shadow loop.");
+    }
+  }
+
+  const expanded = [];
+  if (result.steps[0]?.[0] !== "takeoff") expanded.push(["takeoff", 3]);
+  for (const step of result.steps) {
+    if (["q", "e"].includes(step[0]) && step[1] >= 180) {
+      let rem = step[1];
+      while (rem > 0) {
+        const chunk = Math.min(135, rem);
+        expanded.push([step[0], chunk]);
+        rem -= chunk;
+      }
+    } else {
+      expanded.push(step);
+    }
+  }
+
+  let pose = { ...onPad(), yaw };
+  const mission = expanded.map((step, i) => {
+    const kind = step[0];
+    if ((i && kind === "takeoff") || (kind === "land" && i !== expanded.length - 1)) {
+      throw Error("Use one flight per run");
+    }
+    if (kind === "rotate" && options.allowAcro) {
+      const [pitch, roll, yawDeg] = step[1];
+      const dur = 1.0;
+      return {
+        kind: "acro",
+        x: pose.x - launch.x,
+        z: pose.z - launch.z,
+        alt: pose.alt,
+        yaw: (pose.yaw + yawDeg + 360) % 360,
+        wait: 0,
+        acro: [roll / dur, pitch / dur, yawDeg / dur, 62, dur],
+      };
+    }
+    pose = predict(pose, [step], hangars).end;
+    if (kind !== "land" && pose.alt < 2) {
+      throw Error("Use at least 2 m for this sandbox");
+    }
+    return {
+      kind,
+      x: pose.x - launch.x,
+      z: pose.z - launch.z,
+      alt: pose.alt,
+      yaw: pose.yaw,
+      wait: kind === "hold" ? step[1] : 0,
+    };
+  });
+  return { mission, summary: result.summary || text.trim() };
+}
+
 // Dynamic obstacles are sandbox boxes in FPV scene coordinates. Keep the
 // original mission immutable and replace only the active detour on each edit.
 const MAX_DETOURS = 8;
@@ -68,9 +147,14 @@ function lateralPath(x, z, h, target, boxes) {
   }));
 }
 
-export function followGoal(mission, start) {
+export function followGoal(mission, start, options = {}) {
   const plan = mission.slice();
+  const useGuided = options.mode === "guided";
+  const useAuto = options.mode === "auto";
+  if(useAuto && (plan.length>32 || plan[0]?.kind!=="takeoff" || plan.some(p=>["acro","q","e","inspect"].includes(p.kind))))
+    throw Error("AUTO requires a waypoint route starting with takeoff");
   let braking = false,
+    missionSent = false,
     quietSince = null,
     detours = 0;
   let lastMap = "[]";
@@ -118,6 +202,16 @@ export function followGoal(mission, start) {
       dist.toFixed(2) +
       " m away";
     if (now - since > (90 + target.wait) * 1000) throw Error("Step timed out");
+    if(useAuto && boxes.length) return {done:true,action:"hold",label:"Stopped · AUTO map changed"};
+    if(useAuto && missionSent && (landing || s.mission_seq===plan.length-1) && plan.at(-1).kind==="land"){
+      landing=true;
+      const end=plan.at(-1);
+      if(!s.armed && s.phase==="Ready"){
+        if(Math.hypot(x-end.x,z-end.z)>1 || h>.6) throw Error("Landing outside tolerance");
+        return {done:true,action:"loiter",label:"Complete · AUTO landed and disarmed"};
+      }
+      return {label:"AUTO · landing"};
+    }
     if (landing) {
       if (s.phase === "Ready" && !s.armed) {
         if (dist > 1 || h > 0.6) throw Error("Landing outside tolerance");
@@ -130,9 +224,51 @@ export function followGoal(mission, start) {
         throw Error("Takeoff not confirmed");
       return { label };
     }
-    if (!s.armed || s.phase !== "Manual" || s.mode !== 5)
+    if (!s.armed || s.phase !== "Manual" || ![5, 4, 3, 1].includes(s.mode))
       throw Error("Unexpected simulator mode");
     airborne = true;
+    if (useAuto) {
+      if (!missionSent) {
+        missionSent = true;
+        return {
+          label: label + " · AUTO mission",
+          action: "mission",
+          mission: plan.map((p) => ({
+            east: p.x,
+            north: -p.z,
+            alt: p.alt,
+            wait: p.wait || 0,
+            kind: p.kind,
+          })),
+        };
+      }
+      if (Number.isFinite(s.mission_seq) && s.mission_seq > index) {
+        if (s.mission_seq >= plan.length) throw Error("Unexpected mission index");
+        index = s.mission_seq;
+        since = now;
+        settled = null;
+        return {label: "AUTO · advancing"};
+      }
+      if (s.mission_seq===plan.length-1 && index===plan.length-1 && dist<.6 && Math.abs(dh)<.4 && Math.hypot(vx,vz,vh)<.4){
+        settled ??= now;
+        if(now-settled>=500+target.wait*1000) return {done:true,action:"loiter",label:"Complete · AUTO holding"};
+      } else settled=null;
+      return {label:label+" · AUTO"};
+    }
+    if (target.kind === "acro" && target.acro) {
+      if (settled === null) {
+        settled = now;
+        return { label: label + " · ACRO", action: "acro", acro: target.acro };
+      }
+      if (now - settled >= target.acro[4] * 1000 + 250) {
+        index++;
+        since = now;
+        settled = null;
+        if (index === plan.length) return { done: true, action: "loiter", label: "Complete · holding in SITL" };
+        return { label, action: "loiter" };
+      }
+      return { label: label + " · ACRO" };
+    }
     if (!isPoseSafe(x + launch.x, z + launch.z, h, hangars, 0.25))
       throw Error("Virtual boundary reached");
     // After a diversion the aircraft may be on the other side of a hangar.
@@ -208,6 +344,7 @@ export function followGoal(mission, start) {
       Math.abs(v) < 0.018 ? 0 : clamp(v + Math.sign(v) * 0.08, 0.55);
     return {
       label,
+      ...(useGuided ? { action: "guided", guided: [target.x, -target.z, target.alt, target.yaw] } : {}),
       axes: [
         stick(east * Math.cos(angle) + south * Math.sin(angle)),
         stick(east * Math.sin(angle) - south * Math.cos(angle)),

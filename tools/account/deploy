@@ -30,7 +30,7 @@ for i in {1..300}; do
   elif [[ "$out" == *RELOAD_AP* ]]; then
    printf '%s\n' "$pw" | "${sshpi[@]}" "sudo -S -p '' systemd-run --collect --no-block bash -c 'sleep 1; nmcli connection down FarmDrone || true; exec nmcli --wait 35 connection up FarmDrone'"
    unset pw
-   echo 'Reloaded FarmDrone AP without captive popup. Waiting briefly for reconnect...'
+   echo 'Reloaded FarmDrone AP with Apple portal detection. Waiting briefly for reconnect...'
    sleep 6
    for j in {1..10}; do
     sleep 2

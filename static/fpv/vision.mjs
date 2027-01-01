@@ -41,7 +41,7 @@ export function inspection(text) {
     .toLowerCase()
     .replace(/[.!?]+$/, "")
     .match(
-      /^(?:please |can you |could you )?(?:circle[d]?|orbit|inspect|go around|fly around|fly|trace|survey) (?:around )?(?:(?:the )?(?:perimeter|outside) of )?(?:the |that |this |a )?(?:(nearest|left|right|closest) )?(?:building|hangar|warehouse)(?: (?:on (?:the )?)?(left|right))?(?: (clockwise|counterclockwise))?(?:,? (?:and|then|and then) (return home and land|return home|come back|land))?$/,
+      /^(?:please |can you |could you )?(?:circle[d]?|orbit|inspect|go around|fly around|fly|trace|survey) (?:around )?(?:(?:the )?(?:perimeter|outside) of )?(?:the |that |this |a )?(?:(nearest|left|right|closest) )?(?:building|hangar|warehouse)(?: (?:(?:on|to) (?:the |your )?)?(left|right))?(?: (clockwise|counterclockwise))?(?:,? (?:and|then|and then) (return home and land|return home|come back|land))?$/,
     );
 
   if (!match) return null;

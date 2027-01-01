@@ -1,6 +1,7 @@
 import { recordings } from "./recording-store.js";
-import { replayCsv } from "./telemetry.mjs";
+import { replayCsv, meanTrackDeviation } from "./telemetry.mjs";
 import { indexAtOrBefore } from "./timeline.mjs";
+export { meanTrackDeviation };
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -253,6 +254,20 @@ export function recorder({ map, save, clock, obstacles, getPage }) {
     if (active) active.events.push({ time: nowSec() - active.start, text, kind });
   }
 
+  /** Record a planned 3D trajectory (e.g. simulator forecast) onto the active recording for replay comparison. */
+  function plan(points) {
+    if (!active || !Array.isArray(points) || !points.length) return;
+    if (active.planned.length) active.planned.push({ x: NaN, z: NaN, alt: 0 });
+    for (const p of points) {
+      if (!Number.isFinite(p?.x) || !Number.isFinite(p?.z)) continue;
+      active.planned.push({
+        x: Number(p.x.toFixed(2)),
+        z: Number(p.z.toFixed(2)),
+        alt: Number((p.alt || 0).toFixed(2)),
+      });
+    }
+  }
+
   /** Enqueue sequential IndexedDB persistence for a recording run. */
   function persist(entry) {
     pendingWrite = pendingWrite.then(async () => {
@@ -458,6 +473,7 @@ export function recorder({ map, save, clock, obstacles, getPage }) {
     map({
       point,
       track: run?.samples.slice(0, sampleIdx + 1) || [],
+      planned: run?.planned || [],
       level: zoomLevel,
       virtual: run?.meta.sim,
       blocks: run?.blocks || [],
@@ -520,7 +536,16 @@ export function recorder({ map, save, clock, obstacles, getPage }) {
     $("#example").textContent = rows.some((item) => item.id === "example-hangar")
       ? "▷ Example"
       : "▷ Load example";
-    $("#title").textContent = meta?.name || "No recording";
+    const peakAlt = run?.samples?.length ? Math.max(...run.samples.map((s) => s.alt || 0)) : 0;
+    const peakTilt = run?.samples?.length
+      ? Math.max(...run.samples.map((s) => Math.max(Math.abs(s.roll || 0), Math.abs(s.pitch || 0))))
+      : 0;
+    const meanDev = meanTrackDeviation(run?.samples, run?.planned);
+    const devText = Number.isFinite(meanDev) ? ` · mean dev ${meanDev.toFixed(1)} m` : "";
+    const metricsSummary = meta && run?.samples?.length
+      ? ` · peak ${peakAlt.toFixed(1)} m · max tilt ${Math.round(peakTilt)}°${devText}`
+      : "";
+    $("#title").textContent = (meta?.name || "No recording") + metricsSummary;
     $("#source").textContent = meta ? (meta.sim ? "SIMULATION" : "PI CAMERA") : "REPLAY";
     $("#resolution").textContent = meta?.size || "Recorded";
     $("#seek").max = clipEnd || 1;
@@ -655,6 +680,7 @@ export function recorder({ map, save, clock, obstacles, getPage }) {
       events: [],
       samples: [],
       frames: [],
+      planned: [],
       blocks: isSim ? structuredClone(obstacles) : [],
     };
     recordButton.classList.add("hot");
@@ -795,5 +821,5 @@ export function recorder({ map, save, clock, obstacles, getPage }) {
     save("events.json", JSON.stringify({ recording: run.meta, events: run.events }, null, 2));
   $("#clip").onclick = exportWebmClip;
 
-  return { event, sample, finish, leave, open };
+  return { event, sample, plan, finish, leave, open };
 }

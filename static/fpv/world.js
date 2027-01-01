@@ -1,3 +1,4 @@
+import {updateTracks,clearTracks} from "./live-tracks.mjs";
 import { DEPTH_WIDTH, DEPTH_HEIGHT, preprocessDepthInput } from "./depth-input.mjs";
 import { hangars } from "./hangars.mjs";
 import { mountCamera } from "./mount.js";
@@ -15,7 +16,9 @@ const TEMPORAL_PREV_WEIGHT = 0.65;
 const TRIANGLE_DISCONTINUITY_LIMIT = 0.13;
 const DEPTH_LO_QUANTILE = 0.02;
 const DEPTH_HI_QUANTILE = 0.98;
-const BUILDING_MIN_HALF_SPAN_M = 5;
+const MASK_WIDTH=160, MASK_HEIGHT=96;
+let maskTarget,maskMaterial;
+const maskPixels = new Uint8Array(MASK_WIDTH*MASK_HEIGHT*4);
 const MIN_BUILDING_VOTES = 4;
 const CENTER_VIEW_THRESHOLD = 0.24;
 
@@ -30,11 +33,34 @@ let orbit;
 let cloud;
 let drone;
 let trail;
+let previewLine;
 let surface;
 let previousDepth;
 let grid;
 let mount;
-let session;
+let depthWorker;
+function inferDepth(input) {
+  if (!depthWorker) {
+    $("#depth").textContent = "Loading model";
+    depthWorker = new Worker(new URL("./depth-worker.js", import.meta.url), {type:"module"});
+  }
+  return new Promise((resolve, reject) => {
+    const fail = reason => {
+      clearTimeout(timer);
+      depthWorker.terminate();
+      depthWorker = null;
+      reject(new Error(reason));
+    };
+    const timer = setTimeout(() => fail("Depth worker timeout"), 30000);
+    depthWorker.onerror = e => fail(e.message);
+    depthWorker.onmessage = ({data}) => {
+      clearTimeout(timer);
+      if (data.error) return fail(data.error);
+      resolve(data);
+    };
+    depthWorker.postMessage(input, [input.buffer]);
+  });
+}
 let drag;
 let angle = 0.58;
 let height = 0.47;
@@ -109,6 +135,7 @@ function setupEnvironmentLighting() {
 /** Populate the instanced geometry accumulator and synthetic LiDAR point cloud arrays. */
 function createSceneAccumulator() {
   const batches = new Map();
+  let buildingID=0;
   const pos = [];
   const rgb = [];
 
@@ -121,7 +148,7 @@ function createSceneAccumulator() {
     obj.scale.set(w, h, d);
     obj.rotation.z = rotation;
     obj.updateMatrix();
-    batches.get(type).push([obj.matrix, color]);
+    batches.get(type).push([obj.matrix, color, buildingID]);
 
     if (Math.abs(x) > 50 || Math.abs(z) > 55 || w > 100) return;
 
@@ -148,11 +175,11 @@ function createSceneAccumulator() {
     }
   }
 
-  return { batches, pos, rgb, addItem };
+  return { batches, pos, rgb, addItem, tag:id=>{buildingID=id;} };
 }
 
 /** Add runway markings, the 3m launch pad, terrain hills, four hangars, trees, and grass tufts. */
-function populateTerrainAndObstacles({ addItem }) {
+function populateTerrainAndObstacles({ addItem,tag }) {
   addItem(0, -0.15, 0, 400, 0.25, 400, 0x899855);
   addItem(0, -0.06, 0, 9, 0.12, 150, 0x515760);
 
@@ -204,6 +231,7 @@ function populateTerrainAndObstacles({ addItem }) {
   for (const block of hangars) {
     const [x, z] = block;
     obstacles.push(block.slice());
+    tag(obstacles.length);
     addItem(x, 2.5, z, 12, 5, 18, 0xc5cacf);
     for (const side of [-1, 1]) {
       addItem(x + 3 * side, 5.8, z, 6.7, 0.24, 18.8, 0x47515a, "box", -side * 0.25);
@@ -219,6 +247,7 @@ function populateTerrainAndObstacles({ addItem }) {
     }
   }
 
+  tag(0);
   for (let i = 0; i < TREE_COUNT; i++) {
     const x = (nextRandom() > 0.5 ? 1 : -1) * (7 + nextRandom() * 68);
     const z = nextRandom() * 145 - 72;
@@ -280,6 +309,13 @@ function buildOrbitDroneGroup() {
   );
   orbit.add(trail);
 
+  previewLine = new T.Line(
+    new T.BufferGeometry(),
+    new T.LineBasicMaterial({ color: 0x39ca95 }),
+  );
+  previewLine.visible = false;
+  orbit.add(previewLine);
+
   const hull = new T.Mesh(
     new T.BoxGeometry(0.52, 0.25, 0.72),
     new T.MeshBasicMaterial({ color: 0x242830 }),
@@ -322,6 +358,8 @@ function buildSimulatorField() {
       new T.MeshLambertMaterial({ flatShading: true }),
       instances.length,
     );
+    geometry.setAttribute("buildingID",new T.InstancedBufferAttribute(
+      Float32Array.from(instances, entry=>entry[2]),1));
     instances.forEach(([matrix, color], index) => {
       mesh.setMatrixAt(index, matrix);
       mesh.setColorAt(index, new T.Color(color));
@@ -457,7 +495,7 @@ function drawSceneToCanvas(id, world, camera = cam) {
 }
 
 /** Render both the FPV camera view (in sim) and the 3D spatial orbit view on each frame. */
-export function render(point, path) {
+export function render(point, path, previewPath = null) {
   if (!renderer) return;
 
   const target = new T.Vector3();
@@ -491,6 +529,19 @@ export function render(point, path) {
     } else {
       trail.visible = false;
     }
+
+    if (previewLine) {
+      if (previewPath?.points?.length > 1) {
+        previewLine.geometry.dispose();
+        previewLine.geometry = new T.BufferGeometry().setFromPoints(
+          previewPath.points.map((pt) => new T.Vector3(pt.x, Math.max(0.18, pt.alt ?? point.alt ?? 1), pt.z)),
+        );
+        previewLine.material.color.setHex(previewPath.ok === false ? 0xef6359 : 0x39ca95);
+        previewLine.visible = true;
+      } else {
+        previewLine.visible = false;
+      }
+    }
   }
 
   if (!sim && surface) {
@@ -516,6 +567,7 @@ export function render(point, path) {
 
 /** Hide live depth surface meshes when the Pi camera stream goes offline. */
 export function clearDepth() {
+  clearTracks();
   epoch++;
   if (sim) return;
   if (cloud) cloud.visible = false;
@@ -611,39 +663,32 @@ function applyDepthMeshes({ pos, rgb, heat, indices }) {
 
 /** Run local WebAssembly monocular relative depth estimation on a live Pi camera frame. */
 export async function estimate(img) {
-  if (busy || sim || !img.naturalWidth) return;
+  if (busy || sim || !img.naturalWidth || img.complete===false) return;
+  const frameTime=Number(img.dataset.frameAt);
+  if(Number.isFinite(frameTime) && Date.now()-frameTime>1000){clearTracks();return;}
 
   const version = epoch;
   busy = true;
   try {
-    const ort = await import("./ort.wasm.min.mjs");
-    ort.env.wasm.numThreads = 1;
-    if (!session) {
-      $("#depth").textContent = "Loading model";
-      session = await ort.InferenceSession.create("/static/fpv/depth.onnx", {
-        executionProviders: ["wasm"],
-      });
-    }
-    if (version !== epoch) return;
-
     const prepared = preprocessDepthInput(img);
     if (prepared.rejectedReason) {
+      clearTracks();
       previousDepth = null;
       $("#depth").textContent = "Paused";
       showWarning(prepared.rejectedReason);
       return;
     }
 
-    const out = await session.run({
-      [session.inputNames[0]]: new ort.Tensor("float32", prepared.buffer, [1, 3, DEPTH_HEIGHT, DEPTH_WIDTH]),
-    });
+    const aspect = img.naturalHeight / img.naturalWidth;
+    const prediction = await inferDepth(prepared.buffer);
     if (version !== epoch) return;
 
     const buffers = buildDepthGeometryBuffers(
-      out[session.outputNames[0]].data,
+      prediction,
       prepared.pixels,
-      img.naturalHeight / img.naturalWidth,
+      aspect,
     );
+    if(Number.isFinite(frameTime)) updateTracks(previousDepth,DEPTH_WIDTH,DEPTH_HEIGHT,frameTime,prepared.pixels);
     applyDepthMeshes(buffers);
     showWarning("");
     $("#depth").textContent = "Relative depth";
@@ -658,59 +703,55 @@ export async function estimate(img) {
   }
 }
 
-/** Cast a grid of rays through the FPV camera frustum to find clearly visible buildings and their screen side. */
-// Sample the actual FPV frustum. Only the closest object on each ray can vote.
+/** Render a small object-ID image using the actual FPV lens and depth buffer.
+ * Trees, partial roofs and other occluders use the same meshes the pilot sees.
+ * No extra render is copied to the displayed canvas.
+ */
 export function visibleBuildings() {
   if (!sim || !mount?.lens) return [];
-
-  const lens = mount.lens;
-  lens.updateMatrixWorld();
-  const raycaster = new T.Raycaster();
-  const hitPoint = new T.Vector3();
-  const boxes = obstacles.map(
-    ([x, z, w, d, h]) =>
-      new T.Box3(new T.Vector3(x - w, 0, z - d), new T.Vector3(x + w, h, z + d)),
-  );
-
-  const votes = new Map();
-  for (let u = -16; u <= 16; u++) {
-    for (let v = -10; v <= 10; v++) {
-      raycaster.setFromCamera({ x: u / 17, y: v / 11 }, lens);
-      let nearestIdx = -1;
-      let nearestDepth = Infinity;
-
-      boxes.forEach((box, idx) => {
-        if (!raycaster.ray.intersectBox(box, hitPoint)) return;
-        const dist = hitPoint.distanceTo(raycaster.ray.origin);
-        if (dist < nearestDepth) {
-          nearestDepth = dist;
-          nearestIdx = idx;
-        }
-      });
-
-      if (nearestIdx < 0 || obstacles[nearestIdx][2] < BUILDING_MIN_HALF_SPAN_M) continue;
-
-      const vote = votes.get(nearestIdx) || {
-        block: obstacles[nearestIdx],
-        count: 0,
-        sum: 0,
-      };
-      vote.count++;
-      vote.sum += u / 17;
-      votes.set(nearestIdx, vote);
-    }
+  maskTarget ??= new T.WebGLRenderTarget(MASK_WIDTH,MASK_HEIGHT);
+  maskMaterial ??= new T.ShaderMaterial({
+    vertexShader:`
+      varying float id;
+      #ifdef USE_INSTANCING
+      attribute float buildingID;
+      #endif
+      void main() {
+        vec4 p=vec4(position,1.0);
+        id=0.0;
+        #ifdef USE_INSTANCING
+        p=instanceMatrix*p;
+        id=buildingID;
+        #endif
+        gl_Position=projectionMatrix*modelViewMatrix*p;
+      }`,
+    fragmentShader:`varying float id; void main(){gl_FragColor=vec4(id/255.0,0.0,0.0,1.0);}`
+  });
+  const target=renderer.getRenderTarget(), background=scene.background, material=scene.overrideMaterial;
+  try {
+    scene.overrideMaterial=maskMaterial;
+    scene.background=new T.Color(0);
+    renderer.setRenderTarget(maskTarget);
+    renderer.render(scene,mount.lens);
+    renderer.readRenderTargetPixels(maskTarget,0,0,MASK_WIDTH,MASK_HEIGHT,maskPixels);
+  } finally {
+    renderer.setRenderTarget(target);
+    scene.overrideMaterial=material;
+    scene.background=background;
   }
-
-  return [...votes.values()]
-    .filter((vote) => vote.count >= MIN_BUILDING_VOTES)
-    .map((vote) => ({
-      ...vote,
-      side:
-        vote.sum / vote.count < -CENTER_VIEW_THRESHOLD
-          ? "left"
-          : vote.sum / vote.count > CENTER_VIEW_THRESHOLD
-            ? "right"
-            : "center",
-    }))
-    .sort((a, b) => b.count - a.count);
+  const votes=new Map();
+  for(let i=0;i<maskPixels.length;i+=4) {
+    const id=maskPixels[i];
+    if(!id || id>hangars.length) continue;
+    const vote=votes.get(id) || {block:obstacles[id-1],count:0,sum:0,vertical:0};
+    vote.count++;
+    vote.sum+=((i/4)%MASK_WIDTH+0.5)/MASK_WIDTH;
+    vote.vertical+=1-(Math.floor(i/4/MASK_WIDTH)+0.5)/MASK_HEIGHT;
+    votes.set(id,vote);
+  }
+  return [...votes.values()].filter(v=>v.count>=MIN_BUILDING_VOTES).map(v=>{
+    const screenX=v.sum/v.count, screenY=v.vertical/v.count;
+    const u=2*screenX-1;
+    return {...v,screenX,screenY,side:u < -CENTER_VIEW_THRESHOLD ? "left" : u>CENTER_VIEW_THRESHOLD ? "right":"center"};
+  }).sort((a,b)=>b.count-a.count);
 }

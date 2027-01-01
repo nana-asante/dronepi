@@ -167,3 +167,45 @@ export function loiterAssignments(rows) {
     ? "No Loiter slot assigned"
     : "Loiter slots unknown";
 }
+
+/** Audit ArduPilot failsafe, battery monitor, and arming-check parameters from controller readback. */
+export function auditParameters(rows) {
+  if (!Array.isArray(rows) || !rows.length) {
+    return { ok: false, warnings: ["No parameters read"], remediations: [], summary: "Audit unavailable" };
+  }
+  const map = new Map(rows.map((r) => [r.name, r.value]));
+  const warnings = [];
+  const remediations = [];
+  if (map.get("BATT_MONITOR") === 0) {
+    warnings.push("BATT_MONITOR=0 (pack telemetry off)");
+    remediations.push("Set BATT_MONITOR=4 for voltage + current pack sensing");
+  }
+  if (map.get("FS_THR_ENABLE") === 0) {
+    warnings.push("FS_THR_ENABLE=0 (radio failsafe off)");
+    remediations.push("Set FS_THR_ENABLE=1 (RTL on RC loss)");
+  }
+  if (map.get("FS_GCS_ENABLE") === 0) {
+    warnings.push("FS_GCS_ENABLE=0 (GCS failsafe off)");
+    remediations.push("Set FS_GCS_ENABLE=1 (RTL on link loss)");
+  }
+  if (map.get("FS_GPS_ENABLE") === 0) {
+    warnings.push("FS_GPS_ENABLE=0 (GPS failsafe off)");
+    remediations.push("Set FS_GPS_ENABLE=1 (Land/AltHold on GPS loss)");
+  }
+  if (map.get("ARMING_CHECK") === 0) {
+    warnings.push("ARMING_CHECK=0 (pre-arm checks disabled)");
+    remediations.push("Set ARMING_CHECK=1 to re-enable all pre-arm safety checks");
+  }
+  if (!map.has("FLTMODE1")) {
+    warnings.push("Missing flight mode slots");
+  } else if (![1, 2, 3, 4, 5, 6].some((i) => map.get(`FLTMODE${i}`) === LOITER_MODE_ID)) {
+    warnings.push("No Loiter mode slot");
+    remediations.push("Assign FLTMODE5=5 (or another switch slot) to Loiter");
+  }
+  return {
+    ok: warnings.length === 0,
+    warnings,
+    remediations,
+    summary: warnings.length ? `Audit warnings: ${warnings.join(", ")}` : "Failsafe audit: OK",
+  };
+}

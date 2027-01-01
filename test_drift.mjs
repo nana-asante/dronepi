@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { driftWatch, loiterAssignments, modeName } from "./static/fpv/drift.mjs";
+import { driftWatch, loiterAssignments, auditParameters, modeName } from "./static/fpv/drift.mjs";
 
 const LIVE_STATUS = {
   flight_controller: true,
@@ -74,4 +74,30 @@ test("missing slots are not reported as verified", () => {
     ]),
     "Loiter slots 5, 6",
   );
+});
+
+test("auditParameters flags disabled failsafes and missing Loiter slots", () => {
+  const ok = auditParameters([
+    { name: "BATT_MONITOR", value: 4 },
+    { name: "FS_THR_ENABLE", value: 1 },
+    { name: "FS_GCS_ENABLE", value: 1 },
+    { name: "FS_GPS_ENABLE", value: 1 },
+    { name: "ARMING_CHECK", value: 1 },
+    { name: "FLTMODE1", value: 0 },
+    { name: "FLTMODE5", value: 5 },
+  ]);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.summary, "Failsafe audit: OK");
+
+  const bad = auditParameters([
+    { name: "BATT_MONITOR", value: 0 },
+    { name: "FS_GPS_ENABLE", value: 0 },
+    { name: "FLTMODE1", value: 0 },
+  ]);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.warnings.some((w) => w.includes("BATT_MONITOR=0")));
+  assert.ok(bad.warnings.some((w) => w.includes("FS_GPS_ENABLE=0")));
+  assert.ok(bad.warnings.some((w) => w.includes("No Loiter mode slot")));
+  assert.ok(bad.remediations.some((r) => r.includes("BATT_MONITOR=4")));
+  assert.ok(bad.remediations.some((r) => r.includes("FLTMODE5=5")));
 });

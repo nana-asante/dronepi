@@ -147,6 +147,43 @@ def workspace():
         return updated
 
 
+def _valid_skills_payload(items):
+    """Validate persisted Goal Agent learned skills array strictly."""
+    if not isinstance(items, list) or len(items) > 32:
+        return False
+    for entry in items:
+        if not isinstance(entry, dict):
+            return False
+        if not isinstance(entry.get("trigger"), str) or not (1 <= len(entry["trigger"]) <= 160):
+            return False
+        if not isinstance(entry.get("reasoning"), str) or len(entry["reasoning"]) > 240:
+            return False
+        steps = entry.get("steps")
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 12):
+            return False
+    return True
+
+
+@app.route("/api/skills", methods=["GET", "PUT"])
+def skills_store():
+    """Read or update shared Goal Agent learned skills JSON on local storage."""
+    path = DATA / "skills.json"
+    with lock:
+        if request.method == "GET":
+            if path.is_file():
+                try:
+                    return {"skills": json.loads(path.read_text())}
+                except ValueError:
+                    return {"skills": []}
+            return {"skills": []}
+        body = request.get_json(silent=True) or {}
+        items = body.get("skills")
+        if not _valid_skills_payload(items):
+            abort(400)
+        write_json(path, items)
+        return {"skills": items}
+
+
 def photo_info(path):
     """Read sidecar metadata for a captured photo or synthesize fallback archive metadata."""
     meta = DATA / (path.name + ".json")

@@ -124,7 +124,7 @@ class PiBridge:
 
         return None
 
-    def stream(self):
+    def stream(self, on_error=None):
         """Proxy the Pi's multipart MJPEG video stream to the local browser."""
         try:
             response = self._request("GET", "/stream")
@@ -147,7 +147,9 @@ class PiBridge:
                 try:
                     while data := response.read1(STREAM_CHUNK_BYTES):
                         yield data
-                except (OSError, HTTPException):
+                except (OSError, HTTPException) as exc:
+                    if on_error:
+                        on_error(exc)
                     return
 
         stream_response = Response(

@@ -4,7 +4,7 @@
     name="viewport"
     content="width=device-width,initial-scale=1"
   />
-  <link rel="icon" href="data:," /><title>F450 · Flight deck</title
+  <link rel="icon" href="data:," /><title>{% if check_only %}FarmDrone · Live check{% else %}F450 · Flight deck{% endif %}</title
   ><link rel="stylesheet" href="/static/fpv/deck.css" />
   <header>
     <strong
@@ -27,10 +27,23 @@
       <a href="#flight">Flight test</a><a href="#simulation">Simulation</a
       ><a href="#logs">Logs</a>
     </nav>
-    <span id="state"></span><time></time><small>APM 2.5 · Clone</small
+    <span id="state"></span><time></time><small>{% if check_only %}READ ONLY · LIVE CHECK{% else %}APM 2.5 · Clone{% endif %}</small
     ><button id="theme" title="Toggle theme">☼</button>
     {% if g.pilot %}<a href="/account" title="Account and sign out" aria-label="Account and sign out" style="color:var(--accent);font-size:14px;text-decoration:none">Account</a>{% endif %}
   </header>
+  {% if check_only %}
+  <style>
+  #health{display:flex;gap:6px;flex-wrap:wrap;padding:6px 10px 0}
+  #health[hidden]{display:none}
+  #health span{background:var(--card);border:1px solid var(--line);padding:8px 12px;border-radius:6px;flex:auto;font:600 13px system-ui}
+  #health span::before{content:"●";color:#f5aa49;margin-right:7px}
+  #health [data-ok="yes"]::before{color:#39ca95}
+  #health [data-ok="no"]::before{color:#ef6359}
+  @media(min-width:1051px){main{height:calc(100dvh - 170px)}}
+  </style>
+  <div id="health"><span>Checking FarmDrone…</span></div>
+  <script type="module" src="/static/live-health.js"></script>
+  {% endif %}
   <main>
     <section>
       <h3>

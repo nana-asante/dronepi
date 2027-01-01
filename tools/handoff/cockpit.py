@@ -11,6 +11,7 @@ import socket
 import ssl
 import sys
 import time
+import threading
 
 _HERE = Path(__file__).resolve().parent
 for _candidate in (_HERE, _HERE.parent.parent):
@@ -19,6 +20,10 @@ for _candidate in (_HERE, _HERE.parent.parent):
         break
 
 import sim_language
+import whisper_service
+import monitor
+import flight_assets
+import skill_store
 
 def _load_host():
     """Load the configured Pi DuckDNS hostname from F450_HOST or an adjacent host file."""
@@ -39,13 +44,14 @@ ADDRESS = ("127.0.0.1", 18749)
 LOCAL = "http://127.0.0.1:18749"
 TLS = ssl.create_default_context()
 POOL = queue.LifoQueue(maxsize=4)
+CAMERA_OPEN = threading.Lock()
 
 POOL_MAX_AGE_SECONDS = 10
 REUSED_SOCKET_TIMEOUT_SECONDS = 1.2
 STREAM_TIMEOUT_SECONDS = 15
 STREAM_CONNECT_TIMEOUT_SECONDS = 4
 MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024
-MAX_INTERPRET_BYTES = 10_000
+MAX_INTERPRET_BYTES = sim_language.MAX_INTERPRET_BODY_BYTES
 MAX_VISION_BYTES = 700_000
 STREAM_CHUNK_BYTES = 65536
 COOKIE_NAME = "__Host-F450"
@@ -109,6 +115,22 @@ def _release(conn):
         conn.close()
 
 
+def record_result(kind, status, payload, started):
+    data = payload if isinstance(payload, dict) else {}
+    elapsed = round((time.monotonic() - started) * 1000)
+    detail = f"status={status} ms={elapsed}"
+    if kind == "speech":
+        detail += f" detected={bool(data.get('text'))}"
+    elif kind == "vision":
+        objects = data.get("objects") or []
+        ranged = sum(isinstance(item, dict) and item.get("meters") is not None for item in objects)
+        detail += f" objects={len(objects)} ranged={ranged}"
+    else:
+        count = len(data.get("steps") or data.get("sceneTasks") or [])
+        detail += f" actions={count} clarification={bool(data.get('question'))}"
+    monitor.record(kind, detail)
+
+
 class Cockpit(http.server.BaseHTTPRequestHandler):
     """Local HTTP proxy serving local AI/vision routes directly and relaying Pi calls over TLS."""
 
@@ -116,13 +138,52 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
         """Silence standard HTTPServer stderr logging."""
         pass
 
+    def _skills(self, length):
+        if self.command not in ("GET", "PUT") or length > 262144:
+            return self.send_error(400)
+        writing = self.command == "PUT"
+        body = self.rfile.read(length) if writing else None
+        try:
+            if writing:
+                items = skill_store.checked(json.loads(body))
+                skill_store.save(items)
+            else:
+                items = skill_store.read()
+        except ValueError:
+            return self.send_error(400)
+        except OSError:
+            return self.send_error(500)
+        synced = False
+        pi = Pi()
+        try:
+            pi.request(self.command, "/api/skills", body, self._build_upstream_headers())
+            response = pi.getresponse()
+            if response.status == 200:
+                remote = skill_store.checked(json.loads(response.read(262145)))
+                if not writing:
+                    known = {item["trigger"] for item in items}
+                    items = (items + [item for item in remote if item["trigger"] not in known])[:32]
+                    skill_store.save(items)
+                synced = remote == items
+        except (OSError, ValueError, http.client.HTTPException):
+            monitor.record("skills", "Pi unavailable")
+        finally:
+            pi.close()
+        self._write_local_json(200, {"skills": items, "synced": synced})
+
     def _local_ai(self, route_path, length):
         """Handle local Ollama planning and vision endpoints directly on the Mac."""
         if self.command != "POST":
             self.send_error(405)
             return
 
-        max_len = MAX_INTERPRET_BYTES if route_path == "/api/simulation/interpret" else MAX_VISION_BYTES
+        max_len = MAX_INTERPRET_BYTES if route_path in ("/api/simulation/interpret", "/api/simulation/interpret/stream") else MAX_VISION_BYTES
+        started = time.monotonic()
+        if route_path == "/_f450/transcribe":
+            if self.headers.get("Content-Type") != "audio/pcm" or self.headers.get("X-F450-Audio") != "mono-16000":
+                self.send_error(415)
+                return
+            max_len = whisper_service.MAX_BYTES
         byte_len = int(length)
         if not byte_len or byte_len > max_len:
             self.send_error(413)
@@ -133,12 +194,38 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        if route_path == "/api/simulation/interpret":
+        started = time.monotonic()
+        if route_path == "/_f450/transcribe":
+            status, payload = whisper_service.transcribe(body)
+        elif route_path == "/api/simulation/interpret/stream":
+            status, gen = sim_language.handle_interpret_stream(body, self.headers.get("X-F450-Simulation"))
+            if gen is None or isinstance(gen, dict):
+                record_result("goal", status, gen, started)
+                if gen is None:
+                    self.send_error(status)
+                else:
+                    self._write_local_json(status, gen)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for chunk in gen:
+                if chunk.startswith(("event: result", "event: error")):
+                    status = 200 if chunk.startswith("event: result") else 422
+                    record_result("goal", status, json.loads(chunk.split("data: ", 1)[1]), started)
+                self.wfile.write(chunk.encode())
+                self.wfile.flush()
+            return
+        elif route_path == "/api/simulation/interpret":
             status, payload = sim_language.handle_interpret(body, self.headers.get("X-F450-Simulation"))
         else:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             status, payload = sim_language.handle_vision(body, ctype, self.headers.get("X-F450-Vision"))
 
+        kind = {"/_f450/transcribe": "speech", "/api/vision": "vision"}.get(route_path, "goal")
+        record_result(kind, status, payload, started)
         if payload is None:
             self.send_error(status)
             return
@@ -167,7 +254,7 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
             and len(self.headers.get_all("Content-Length", [])) <= 1
             and self.headers.get("Sec-Fetch-Site") in (None, "none", "same-origin")
             and self.headers.get("Origin") in (None, LOCAL)
-            and not (self.command == "POST" and self.headers.get("Origin") != LOCAL)
+            and not (self.command in ("POST", "PUT") and self.headers.get("Origin") != LOCAL)
         )
 
     def _build_upstream_headers(self):
@@ -178,7 +265,7 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
         if COOKIE_NAME in cookies:
             headers["Cookie"] = cookies[COOKIE_NAME].OutputString()
 
-        if self.command == "POST":
+        if self.command in ("POST", "PUT"):
             headers["Origin"] = "https://" + HOST
 
         return headers
@@ -191,7 +278,9 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
             upstream.request(self.command, self.path, body, headers)
             return upstream, upstream.getresponse()
 
-        upstream, reused = _take()
+        # Mutations are never retried. A reused read socket has a 1.2s
+        # deadline, shorter than the controller acknowledgement window.
+        upstream, reused = (Pi(), False) if self.command in ("POST", "PUT") else _take()
         try:
             if reused and upstream.sock is not None:
                 upstream.sock.settimeout(REUSED_SOCKET_TIMEOUT_SECONDS)
@@ -211,8 +300,26 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
 
     def _forward_upstream_response(self, response, streaming_req):
         """Copy allowed upstream status, headers, cookies, redirects, and body back to Chrome."""
+        route = self.path.split("?", 1)[0]
+        body = None
+        if self.command == "GET" and route in ("/", "/api/status", "/static/fpv/deck.js"):
+            body = response.read()
+            if route == "/api/status":
+                monitor.telemetry(response.status, body)
+            elif route == "/static/fpv/deck.js" and response.status == 200:
+                # Older Pi builds tie the image lifetime to applyLiveStatus.
+                body = monitor.guard_camera(body)
+            elif response.status == 200 and b"/static/fpv/deck.js" in body:
+                body = body.replace(b'"/static/fpv/deck.js"', b'"/static/fpv/deck.js?camera=2"')
+                body += b'<script src="/_f450/monitor.js"></script>'
+                monitor.record("dashboard", "monitor installed")
         self.send_response(response.status)
+        if body is not None:
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
         for field in FORWARDED_RESPONSE_HEADERS:
+            if body is not None and field in ("Content-Length", "Cache-Control"):
+                continue
             if field in response.headers:
                 self.send_header(field, response.headers[field])
 
@@ -230,8 +337,12 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
         content_type = response.getheader("Content-Type", "")
-        if self.command == "HEAD":
+        if body is not None:
+            self.wfile.write(body)
+        elif self.command == "HEAD":
             response.read()
+        elif streaming_req and response.status == 200:
+            monitor.forward(response, self.wfile)
         elif not streaming_req and not content_type.startswith("multipart/") and (response.length is not None or response.chunked):
             data = response.read()
             if data:
@@ -255,7 +366,40 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
             return
 
         route_path = self.path.split("?", 1)[0]
-        if route_path in ("/api/simulation/interpret", "/api/vision"):
+        if route_path == "/api/skills":
+            return self._skills(int(length))
+        if self.command == "PUT":
+            return self.send_error(405)
+        if route_path == "/_f450/event":
+            if self.command != "POST" or int(length) > 32:
+                return self.send_error(400)
+            event = self.rfile.read(int(length))
+            if event not in (b"started", b"completed", b"cancelled", b"tracking", b"lost"):
+                return self.send_error(400)
+            monitor.record("dashboard", event.decode())
+            return self._write_local_json(200, {})
+        if self.command in ("GET", "HEAD") and route_path.startswith("/static/fpv/"):
+            try:
+                if flight_assets.serve(self, route_path):
+                    return
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        if route_path in ("/_f450/monitor.js", "/_f450/camera-worker.js", "/_f450/health"):
+            if self.command != "GET":
+                self.send_error(405)
+                return
+            script = route_path.endswith(".js")
+            if not script:
+                monitor.record("browser", "monitor polling")
+            raw = (_HERE / route_path.split("/")[-1]).read_bytes() if script else json.dumps(monitor.snapshot()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript" if script else "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if route_path in ("/api/simulation/interpret", "/api/simulation/interpret/stream", "/api/vision", "/_f450/transcribe"):
             self._local_ai(route_path, length)
             return
 
@@ -276,18 +420,57 @@ class Cockpit(http.server.BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
 
-            upstream, response = self._send_upstream_request(streaming_req, body, headers)
+            motor_request = self.command in ("POST", "PUT") and route_path == "/api/motor-test"
+            if motor_request:
+                monitor.motor_event("requested")
+            viewer = self.command == "GET" and self.path.startswith("/stream?camera=")
+            if viewer:
+                # Only share an already authorized stream within the same
+                # signed-in session. Never pool anonymous viewers across tabs.
+                cookie = headers.get("Cookie")
+                key = (cookie, headers.get("Authorization"), None if cookie else self.path)
+                with CAMERA_OPEN:
+                    with monitor.lock:
+                        feed = monitor.viewers.get(key)
+                    if feed is not None and not feed.closed:
+                        monitor.record("browser", "reattached to live Pi stream")
+                    else:
+                        feed = None
+                        upstream, response = self._send_upstream_request(True, body, headers)
+                        if response.status == 200 and response.getheader("Content-Type", "").startswith("multipart/"):
+                            feed = monitor.CameraFeed(key)
+                            with monitor.lock:
+                                monitor.viewers[key] = feed
+                            threading.Thread(target=feed.read_pi, args=(upstream, response), daemon=True).start()
+                            upstream = None
+                if feed is not None:
+                    feed.send(self)
+                    return
+            else:
+                upstream, response = self._send_upstream_request(streaming_req, body, headers)
+            if motor_request:
+                monitor.motor_event(f"response HTTP {response.status}")
+            if streaming_req and self.path.startswith("/stream?retry="):
+                monitor.record("browser", "camera retry")
+            if streaming_req and response.status != 200:
+                monitor.record("video", f"HTTP {response.status}")
             started = True
             self._forward_upstream_response(response, streaming_req)
 
             if not streaming_req and not response.will_close and response.isclosed():
                 _release(upstream)
                 upstream = None
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
+            if route_path == "/api/motor-test":
+                monitor.motor_event("response uncertain " + type(exc).__name__)
+            if route_path in ("/", "/api/status", "/stream"):
+                monitor.record("relay", route_path + " " + type(exc).__name__)
             if not started:
+                if route_path == "/api/status":
+                    monitor.telemetry(502, b"")
                 self.send_error(502, "Join FarmDrone and retry. Secure Pi connection unavailable.")
         finally:
             if upstream is not None:
                 upstream.close()
 
-    do_GET = do_POST = do_HEAD = relay
+    do_GET = do_PUT = do_POST = do_HEAD = relay

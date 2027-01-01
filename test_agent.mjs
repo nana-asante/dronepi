@@ -179,3 +179,22 @@ test("a new obstruction during a relative leg preserves the original endpoint an
   assert.equal(steps.length,0);
   assert.ok(Math.hypot(state.x-2,state.z+16)<0.1);
 });
+
+test("H1-H4 labels, distant visible buildings, and 'to your left' orbits resolve locally", () => {
+  const pose = onPad();
+  const h3 = parseGoalRequest("fly to H3", pose, SCENE_BLOCKS);
+  assert.equal(h3.label, "Visit Hangar 3");
+
+  const orbitH3 = parseGoalRequest("circle h3", pose, SCENE_BLOCKS);
+  assert.equal(orbitH3.label, "Inspect Hangar 3");
+
+  const visible = [
+    { block: SCENE_BLOCKS[0], side: "left" },
+    { block: SCENE_BLOCKS[2], side: "center" },
+  ];
+  const distant = parseGoalRequest("fly to the building in the distance", pose, SCENE_BLOCKS, visible);
+  assert.equal(distant.label, "Visit Hangar 3");
+
+  const leftOrbit = parseGoalRequest("circle the building to your left", pose, SCENE_BLOCKS, visible);
+  assert.equal(leftOrbit.label, "Inspect Hangar 1");
+});

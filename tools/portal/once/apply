@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+etc=/etc/farmdrone
+dns=/etc/NetworkManager/dnsmasq-shared.d/90-f450.conf
+test "$(nmcli -g GENERAL.CONNECTION device show wlan0)" = FarmDrone
+test "$(nmcli -g ipv4.method connection show FarmDrone)" = shared
+test -f "$dns"
+cp "$etc/nginx.conf" old.conf
+cp "$dns" old.dns
+host=$(python3 -B configure.py)
+echo "Backup $PWD"
+if ! sudo -n -v 2>/dev/null; then sudo -S -p '' -v; fi
+sudo -n /usr/sbin/dnsmasq --test --conf-file="$PWD/new.dns"
+sudo -n "$etc/nginx" -t -p /run/farmproxy/ -e stderr -c "$PWD/new.conf"
+python3 -B probe.py before
+if test -f "$etc/iphone.html"; then cp "$etc/iphone.html" old.html; fi
+rollback(){
+    trap - EXIT
+    sudo -n install -m644 old.conf "$etc/nginx.conf"
+    sudo -n install -m644 old.dns "$dns"
+    if test -f old.html; then sudo -n install -m644 old.html "$etc/iphone.html"; fi
+    sudo -n systemctl kill --kill-who=main -s HUP farmproxy
+    echo "Portal configuration reverted" >&2
+}
+trap rollback EXIT
+sudo -n install -m644 iphone.html "$etc/iphone.html"
+sudo -n install -m644 new.conf "$etc/nginx.conf"
+sudo -n systemctl kill --kill-who=main -s HUP farmproxy
+get(){ curl --noproxy '*' -fsS --max-time 4 --resolve "$host:443:10.42.0.1" "https://$host/$1"; }
+for i in {1..10}; do if get farm-capport | grep -q user-portal-url; then break; fi; sleep 1; done
+get farm-capport | grep -F "https://$host/farm-welcome"
+get farm-welcome | grep -F 'Welcome to FarmDrone'
+curl -fsS --max-time 4 -H 'Host: captive.apple.com' -o /dev/null -w '%{redirect_url}' http://10.42.0.1/hotspot-detect.html | grep -F 'http://10.42.0.1/welcome'
+python3 -B probe.py before
+sudo -n install -m600 old.dns "$etc/portal-dns.previous"
+sudo -n install -m644 new.dns "$dns"
+# Run independently of SSH. Recover the original DHCP configuration if activation fails.
+sudo -n systemd-run --collect --no-block /bin/bash -c '
+sleep 4
+restart_ap(){
+  nmcli --wait 10 connection down FarmDrone || true
+  nmcli --wait 35 connection up FarmDrone || return 1
+  sleep 4
+  systemctl is-active --quiet farmproxy && pgrep -ax dnsmasq | grep -q "10[.]42[.]0[.]1"
+}
+if ! restart_ap; then
+  install -m644 /etc/farmdrone/portal-dns.previous /etc/NetworkManager/dnsmasq-shared.d/90-f450.conf
+  restart_ap
+fi'
+trap - EXIT
+echo PORTAL_STAGED

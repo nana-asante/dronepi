@@ -140,8 +140,11 @@ $("#clearBlocks").onclick = () => {
   boxes = [];
 };
 const goalState = $("#goalState");
-import("./sitl-goal.mjs")
-  .then((module) => {
+let sharedSkills;
+Promise.all([import("./sitl-goal.mjs"), import("./fpv/skill-memory.mjs")])
+  .then(async ([module, memory]) => {
+    sharedSkills = memory.skillLibrary();
+    await sharedSkills.sync();
     planner = module;
   })
   .catch((error) => {
@@ -158,8 +161,10 @@ function stopGoal(message) {
   $("#stopGoal").hidden = true;
 }
 
-$("#runGoal").onclick = () => {
+let compilingGoal = false;
+$("#runGoal").onclick = async () => {
   if (
+    compilingGoal ||
     follow ||
     !planner ||
     (gate && !gate.clear(performance.now())) ||
@@ -168,12 +173,19 @@ $("#runGoal").onclick = () => {
     info.armed
   )
     return;
+  compilingGoal = true;
+  $("#runGoal").disabled = true;
+  goalState.textContent = "Planning goal…";
   try {
     boxes = [];
     leg = null;
     noticeUntil = 0;
-    route = planner.compileGoal($("#goalText").value, info.yaw);
-    follow = planner.followGoal(route, performance.now());
+    const compiled = planner.compileNaturalGoal
+      ? await planner.compileNaturalGoal($("#goalText").value, info.yaw, {skills: sharedSkills})
+      : { mission: planner.compileGoal($("#goalText").value, info.yaw) };
+    if (info?.phase !== "Ready" || info.armed) return;
+    route = compiled.mission;
+    follow = planner.followGoal(route, performance.now(), {mode: $("#navigationMode").value});
     cameraFailed = false;
     visionButton.disabled = true;
     clearInput();
@@ -184,6 +196,8 @@ $("#runGoal").onclick = () => {
   } catch (error) {
     route = [];
     stopGoal(error.message);
+  } finally {
+    compilingGoal = false;
   }
 };
 $("#stopGoal").onclick = () => {
@@ -295,8 +309,21 @@ function update(snapshot) {
 }
 
 /** Open or replace the WebSocket link to the local ArduCopter SITL relay. */
-function connect() {
+let clockOffset = 0;
+async function connect() {
   if (ws) ws.close();
+  try {
+    const start = performance.now();
+    const response = await fetch("/clock", {cache: "no-store", signal: AbortSignal.timeout(2000)});
+    const {ms} = await response.json();
+    const elapsed = performance.now() - start;
+    if (!Number.isFinite(ms) || elapsed > 200) throw Error();
+    clockOffset = ms + elapsed / 2 - performance.now();
+  } catch {
+    $("#phase").textContent = "Simulator clock unavailable";
+    $("#reconnect").hidden = false;
+    return;
+  }
   const link = (ws = new WebSocket(SITL_WS_URL));
   $("#reconnect").hidden = true;
   let error = "";
@@ -594,6 +621,7 @@ setInterval(() => {
     sim.active && document.hasFocus() && !dialog.open
       ? inputAxes(performance.now())
       : {};
+  let mission;
   let sticks = [
     axes.right || 0,
     axes.forward || 0,
@@ -649,6 +677,7 @@ setInterval(() => {
           goalState.textContent = result.label;
           if (result.done) stopGoal(result.label);
           if (result.action) action = result.action;
+          mission = result.mission;
           if (result.axes) sticks = result.axes;
         }
       }
@@ -660,8 +689,9 @@ setInterval(() => {
   }
   ws.send(
     JSON.stringify({
-      at: Date.now(),
+      at: performance.now() + clockOffset,
       action,
+      mission,
       axes: sticks,
     }),
   );

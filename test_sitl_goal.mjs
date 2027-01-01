@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compileGoal, followGoal } from "./static/sitl-goal.mjs";
+import { compileGoal, compileNaturalGoal, followGoal } from "./static/sitl-goal.mjs";
 
 const ready = {
   online: true,
@@ -90,4 +90,73 @@ test("SITL feedback stays bounded and waits for a full hold", () => {
   run(flying, 100);
   assert.equal(run(flying, 2500).done, undefined);
   assert.equal(run(flying, 2600).done, true);
+});
+
+test("SITL natural goal bridge translates model plans, splits large turns, and blocks motor stunts", async t => {
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    json: async () => ({
+      fresh: true,
+      steps: [
+        { action: "forward", value: 4 },
+        { action: "yaw_right", value: 180 },
+        { action: "land", value: 0 },
+      ],
+      geometry: [],
+      reverse: false,
+    }),
+  }));
+  const { mission } = await compileNaturalGoal("move ahead four meters, spin around, and set down", 0);
+  assert.equal(mission[0].kind, "takeoff");
+  assert.equal(mission.filter((m) => m.kind === "e").length, 2);
+  assert.equal(mission.at(-1).kind, "land");
+
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    json: async () => ({
+      fresh: true,
+      steps: [
+        { action: "motors", value: [92, 92, 8, 8, 0.68] },
+        { action: "stabilize", value: 0.9 },
+      ],
+      geometry: [],
+      reverse: false,
+    }),
+  }));
+  await assert.rejects(() => compileNaturalGoal("do a backflip", 0), /Loiter sandbox/);
+
+  // GUIDED setpoint mode and opt-in ACRO rotation support.
+  const guidedRun = followGoal([{ kind: "goto", x: 10, z: -6, alt: 4, yaw: 90, wait: 0 }], 0, { mode: "guided" });
+  guidedRun(flying, 0);
+  const cmd = guidedRun(flying, 50);
+  assert.equal(cmd.action, "guided");
+  assert.deepEqual(cmd.guided, [10, 6, 4, 90]);
+
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    json: async () => ({
+      fresh: true,
+      steps: [{ action: "rotate", value: [360, 0, 0] }],
+      geometry: [],
+      reverse: false,
+    }),
+  }));
+  const acroPlan = await compileNaturalGoal("do a flip", 0, { allowAcro: true });
+  assert.ok(acroPlan.mission.some((m) => m.kind === "acro"));
+
+  const autoMission = compileGoal("fly forward 6 meters", 0);
+  const autoStep = followGoal(autoMission, 0, { mode: "auto" });
+  const uploadCmd = autoStep(
+    { online: true, fresh: true, phase: "Manual", armed: true, mode: 5, xyz: [0, 0, 3], velocity: [0, 0, 0], yaw: 0 },
+    1000,
+    [],
+  );
+  assert.equal(uploadCmd.action, "mission");
+  assert.ok(Array.isArray(uploadCmd.mission) && uploadCmd.mission.length >= 2);
+  const activeCmd = autoStep(
+    { online: true, fresh: true, phase: "Manual", armed: true, mode: 3, mission_seq: 1, xyz: [0, -6, 3], velocity: [0, 0, 0], yaw: 0 },
+    2000,
+    [],
+  );
+  assert.match(activeCmd.label, /AUTO/);
 });

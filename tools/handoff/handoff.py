@@ -18,7 +18,7 @@ HANDOFF_HOST = "127.0.0.1:18748"
 LOG = Path.home() / "Library/Logs/F450-browser.log"
 MAX_LOG_BYTES = 32768
 LAUNCH_COOLDOWN_SECONDS = 12
-WATCH_INTERVAL_SECONDS = 3
+WATCH_INTERVAL_SECONDS = 1
 
 gate = threading.Lock()
 last_open = -60
@@ -118,13 +118,18 @@ class Portal(http.server.BaseHTTPRequestHandler):
     do_OPTIONS = respond
 
 
+class DashboardServer(http.server.ThreadingHTTPServer):
+    # A module load can queue many local requests alongside video and telemetry.
+    request_queue_size = 64
+
+
 def _serve():
     """Run local HTTP handoff + TLS cockpit servers and monitor FarmDrone Wi-Fi joins."""
     if not HOST:
         sys.exit("Set F450_HOST or write the DuckDNS hostname to host before starting handoff.")
 
     with http.server.ThreadingHTTPServer(ADDRESS, Portal) as portal_server, \
-            http.server.ThreadingHTTPServer(cockpit.ADDRESS, cockpit.Cockpit) as relay:
+            DashboardServer(cockpit.ADDRESS, cockpit.Cockpit) as relay:
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         threading.Thread(target=portal_server.serve_forever, daemon=True).start()
         record("Watching for FarmDrone")

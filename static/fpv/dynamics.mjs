@@ -1,3 +1,4 @@
+import {advanceRotation, advanceMotors, advanceStabilize, tiltDegrees} from "./motion.mjs";
 import {
   compass,
   launch,
@@ -99,12 +100,24 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ, focusX, focusZ]) 
   } else if (key === "home") {
     x = launch.x;
     z = launch.z;
+  } else if (key === "track") {
+    const standoff = Number.isFinite(focusX) ? Math.max(2, focusX) : 5;
+    const dx = value - state.x;
+    const dz = inspectX - state.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const travel = Math.max(0, dist - standoff);
+    x = state.x + (dx / dist) * travel;
+    z = state.z + (dz / dist) * travel;
+  }
+
+  if (key === "motors" || key === "stabilize") {
+    return { x: state.x, z: state.z, alt: state.alt, yaw: state.angle, wait: 0, spool: 0 };
   }
 
   const alt =
     key === "land"
       ? 0
-      : key === "goto"
+      : key === "goto" || key === "track"
         ? inspectZ
         : ["takeoff", "above", "below", "altitude"].includes(key)
           ? value
@@ -125,6 +138,7 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ, focusX, focusZ]) 
       ? state.angle + (((value - state.yaw + 540) % 360) - 180)
       : state.angle + (key === "q" ? -value : key === "e" ? value : 0);
 
+  if (key === "rotate") yaw += value[2];
   // Face optional landmark focus or forward flight track during 3D waypoint transit.
   if (key === "goto") {
     if (Number.isFinite(focusX) && Number.isFinite(focusZ)) {
@@ -134,6 +148,9 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ, focusX, focusZ]) 
       const travelBearing = Math.atan2(x - state.x, state.z - z) / DEG_TO_RAD;
       yaw = state.angle + (((travelBearing - state.yaw + 540) % 360) - 180);
     }
+  } else if (key === "track") {
+    const aimBearing = Math.atan2(value - x, z - inspectX) / DEG_TO_RAD;
+    yaw = state.angle + (((aimBearing - state.yaw + 540) % 360) - 180);
   }
 
   return {
@@ -150,6 +167,8 @@ function buildStepGoal(state, [key, value, inspectX, inspectZ, focusX, focusZ]) 
 export function brake(state) {
   state.vx = state.vz = state.climb = state.rate = state.speed = 0;
   state.goal = null;
+  state.quat = null;
+  state.pitchRate = state.rollRate = 0;
   if (!state.alt) {
     state.armed = false;
     state.throttle = 0;
@@ -225,6 +244,9 @@ function integrateYawMotion(state, dt, keys, step) {
   if (step?.[0] === "inspect") {
     const bearing = Math.atan2(step[4] - state.x, state.z - step[5]) / DEG_TO_RAD;
     goal.yaw = state.angle + (((bearing - state.yaw + 540) % 360) - 180);
+  } else if (step?.[0] === "track") {
+    const bearing = Math.atan2(step[1] - state.x, state.z - step[2]) / DEG_TO_RAD;
+    goal.yaw = state.angle + (((bearing - state.yaw + 540) % 360) - 180);
   }
 
   const desiredYawRate = goal
@@ -267,11 +289,21 @@ function integrateVerticalAndCheckCollisions(state, dt, keys, step, blocks, crui
   );
   if (collided) throw Error("Obstacle · Motion stopped");
 
+  const groundCushion = alt > 0 && alt < 0.7 ? 1 - 0.14 * (1 - alt / 0.7) : 1;
+  const propwashTilt = state.climb < -1.2 && Math.hypot(state.vx, state.vz) < 1.0 && step?.[0] !== "land"
+    ? Math.sin((state.elapsed || 0) * 15) * 0.35
+    : 0;
+  if (propwashTilt) {
+    state.roll += propwashTilt * dt * 4;
+    state.pitch -= propwashTilt * dt * 4;
+  }
+
   const throttlePct = alt
     ? Math.min(
         100,
-        ((apm.POSCON_THR_HOVER / 10) * (1 + verticalAccel / GRAVITY_MPS2)) /
-          (Math.cos(state.roll * DEG_TO_RAD) * Math.cos(state.pitch * DEG_TO_RAD)),
+        (((apm.POSCON_THR_HOVER / 10) * (1 + verticalAccel / GRAVITY_MPS2)) /
+          (Math.cos(state.roll * DEG_TO_RAD) * Math.cos(state.pitch * DEG_TO_RAD))) *
+          groundCushion,
       )
     : 0;
 
@@ -308,6 +340,26 @@ export function physics(
 
   if (!state.alt && !step) {
     brake(state);
+    return false;
+  }
+  if (step?.[0] === "rotate" && !state.goal.recovering) {
+    advanceRotation(state,dt,blocks,wind);
+    return false;
+  }
+  if (step?.[0] === "motors") {
+    if (advanceMotors(state, dt, blocks, wind)) {
+      state.goal = null;
+      queue.shift();
+      return true;
+    }
+    return false;
+  }
+  if (step?.[0] === "stabilize") {
+    if (advanceStabilize(state, dt, blocks, wind)) {
+      state.goal = null;
+      queue.shift();
+      return true;
+    }
     return false;
   }
   if (state.goal?.spool > 0) return advanceSpooling(state, dt);
@@ -359,7 +411,7 @@ export function predict(state, steps, blocks, settings = {}) {
 
   for (let tick = 0; tick < physicsHz * MAX_PREVIEW_SECONDS; tick++) {
     if (tick % PATH_RECORD_INTERVAL_STEPS === 0) {
-      path.push({ x: simState.x, z: simState.z });
+      path.push({ x: simState.x, z: simState.z, alt: simState.alt });
     }
     try {
       physics(simState, 1 / physicsHz, emptyKeys, queue, blocks, settings);
@@ -367,10 +419,73 @@ export function predict(state, steps, blocks, settings = {}) {
       throw Error(`Step ${steps.length - queue.length + 1} · ${error.message}`);
     }
     if (!queue.length) {
-      path.push({ x: simState.x, z: simState.z });
+      if (!settings.allowUnlevelEnd) {
+        const tilt = tiltDegrees(simState);
+        if (tilt > 25) {
+          throw Error(
+            `Ended un-upright (${Math.round(tilt)}° tilt, ${Math.round(simState.pitch || 0)}° pitch, ${Math.round(simState.roll || 0)}° roll). Add counter-torque or stabilize.`,
+          );
+        }
+      }
+      path.push({ x: simState.x, z: simState.z, alt: simState.alt });
       return { path, seconds: (tick + 1) / physicsHz, end: simState };
     }
   }
 
   throw Error("Plan exceeds 20 minutes or cannot settle");
+}
+
+/** Estimate horizontal wind vector and speed online from tilt-vs-acceleration drag residual. */
+export function createWindEstimator() {
+  let wx = 0;
+  let wz = 0;
+  let prev = null;
+
+  return {
+    update(sample, dt) {
+      if (!sample || !Number.isFinite(dt) || dt <= 1e-4 || dt > 0.25) return this.read();
+      const vx = sample.vx || 0;
+      const vz = sample.vz || 0;
+      const alt = sample.alt || 0;
+      if (alt < 0.25 || Math.hypot(sample.roll || 0, sample.pitch || 0) > 35) {
+        prev = { vx, vz };
+        return this.read();
+      }
+      const yawRad = (sample.yaw || 0) * DEG_TO_RAD;
+      const cosYaw = Math.cos(yawRad);
+      const sinYaw = Math.sin(yawRad);
+      const latAccel = GRAVITY_MPS2 * Math.tan((sample.roll || 0) * DEG_TO_RAD);
+      const rearAccel = GRAVITY_MPS2 * Math.tan((sample.pitch || 0) * DEG_TO_RAD);
+      const aTiltX = latAccel * cosYaw - rearAccel * sinYaw;
+      const aTiltZ = latAccel * sinYaw + rearAccel * cosYaw;
+      const obsAx = prev ? (vx - prev.vx) / dt : 0;
+      const obsAz = prev ? (vz - prev.vz) / dt : 0;
+      prev = { vx, vz };
+
+      const dragX = aTiltX - obsAx;
+      const dragZ = aTiltZ - obsAz;
+      const dragMag = Math.hypot(dragX, dragZ);
+      let instWx = 0;
+      let instWz = 0;
+      if (dragMag > 1e-4) {
+        const airSpeed = Math.sqrt(dragMag / QUADRATIC_DRAG_COEFF);
+        const denom = QUADRATIC_DRAG_COEFF * airSpeed;
+        instWx = vx - dragX / denom;
+        instWz = vz - dragZ / denom;
+      }
+      const alpha = 1 - Math.exp(-dt / 1.5);
+      wx += alpha * (instWx - wx);
+      wz += alpha * (instWz - wz);
+      return this.read();
+    },
+    read() {
+      const speed = Math.hypot(wx, wz);
+      const heading = speed > 0.1
+        ? ((((Math.atan2(wx, -wz) / DEG_TO_RAD) % 360) + 360) % 360)
+        : 0;
+      return { wx, wz, speed, heading };
+    },
+    get speed() { return Math.hypot(wx, wz); },
+    reset() { wx = 0; wz = 0; prev = null; },
+  };
 }

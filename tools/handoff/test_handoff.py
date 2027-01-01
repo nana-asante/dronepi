@@ -61,6 +61,7 @@ class BrowserTest(unittest.TestCase):
             self.run.assert_not_called()
 
 
+@patch.object(cockpit.monitor, "record", lambda *_: None)
 class RelayPoolTest(unittest.TestCase):
     """Verify connection pool reuse, stale-socket retry, and local Ollama route isolation."""
 
@@ -82,6 +83,46 @@ class RelayPoolTest(unittest.TestCase):
             return res.status, res.read()
         finally:
             conn.close()
+
+    def test_skill_replication_and_origin_checks(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        port = self._start_server(cockpit.Cockpit)
+        headers = {"Origin": cockpit.LOCAL, "Content-Type": "application/json"}
+        items = [{"trigger":"rise", "reasoning":"up", "steps":[{"action":"offset","value":[0,1,0]}]}]
+        body = json.dumps({"skills": items}).encode()
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            cockpit.skill_store, "PATH", Path(root) / "skills.json"
+        ), patch.object(cockpit, "Pi") as pi:
+            self.assertEqual(self._request_relay(port, "PUT", "/api/skills", body)[0], 403)
+            self.assertEqual(self._request_relay(port, "PUT", "/api/status", body, headers)[0], 405)
+            pi.assert_not_called()
+            response = pi.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = body
+            status, result = self._request_relay(port, "PUT", "/api/skills", body, headers)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(result)["synced"])
+            self.assertEqual(pi.return_value.request.call_args.args[:3], ("PUT", "/api/skills", body))
+            pi.return_value.request.side_effect = TimeoutError()
+            status, result = self._request_relay(port, "GET", "/api/skills")
+            self.assertEqual(json.loads(result), {"skills": items, "synced": False})
+
+    def test_offline_assets_and_request_guards(self):
+        port = self._start_server(cockpit.Cockpit)
+        with patch.object(cockpit, "Pi", side_effect=AssertionError("unexpected Pi connection")):
+            for name in ("deck.js", "depth-worker.js", "tn/major.gz", "depth.onnx",
+                         "ort-wasm-simd-threaded.wasm", "tennessee-aerial/progress.json"):
+                self.assertEqual(self._request_relay(port, "HEAD", "/static/fpv/" + name), (200, b""))
+            status, body = self._request_relay(port, "GET", "/static/fpv/deck.js")
+            self.assertEqual(status, 200)
+            self.assertIn(b"img.dataset.cameraOwner", body)
+            status, _ = self._request_relay(port, "GET", "/static/fpv/deck.js", headers={"Origin":"https://invalid.example"})
+            self.assertEqual(status, 403)
+        for name in ("../cockpit.py", "tn/../../host", ".env", "tennessee-aerial/download.lock"):
+            self.assertFalse(cockpit.flight_assets.serve(None, "/static/fpv/" + name))
 
     def test_reuses_keepalive_connection_and_retries_stale_socket(self):
         """Reuse healthy idle sockets and retry once on dropped keep-alive connections."""

@@ -199,3 +199,71 @@ test("a heartbeat alone cannot validate a GPS route or provide controller home",
   assert.match(result.note,/Shadow complete/);
   assert.equal(result.x,125);
 });
+
+test("Flight test draft and Shadow loop route around live metric obstacles and refine motor maneuvers", async t => {
+  const signal = new AbortController().signal;
+  const liveBlocks = [[0, -2, 1.5, 1.5, 8]];
+  const detourDraft = await draft("forward 12 meters", { altitude: 0, x: 0, z: 4, blocks: liveBlocks }, signal);
+  assert.ok(detourDraft.notes.some((n) => n.includes("detour")));
+
+  const shadow = createShadowSession({
+    steps: detourDraft.previous,
+    startPoint: { x: 0, z: 4, yaw: 0 },
+    anchor: detourDraft.anchor,
+    blocks: liveBlocks,
+  });
+  let snap = shadow.snapshot();
+  for (let i = 0; i < 800 && snap.running; i++) snap = shadow.tick(0.05);
+  assert.equal(snap.running, false);
+  assert.ok(Math.hypot(snap.x - 0, snap.z - -8) < 0.5);
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_url, req) => {
+    const body = JSON.parse(req.body);
+    calls.push(body);
+    const dur = calls.length === 1 ? 0.52 : 0.68;
+    return {
+      ok: true,
+      json: async () => ({
+        fresh: true,
+        reasoning: "Backflip for Shadow loop",
+        steps: [
+          { action: "motors", value: [92, 92, 8, 8, dur] },
+          { action: "stabilize", value: 0.9 },
+        ],
+        geometry: [],
+        reverse: false,
+      }),
+    };
+  });
+  const flipDraft = await draft("do a backflip", { altitude: 4, modelGoal: true, snapshot: "ZmFrZQ==" }, signal);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].image, "ZmFrZQ==");
+  assert.equal(calls[0].fast, true);
+  assert.match(flipDraft.summary, /Backflip/);
+
+  // Visual servoing target + battery safety gate advisory.
+  const tracked = await draft("track the tree", {
+    altitude: 0,
+    x: 0,
+    z: 4,
+    liveTargets: [{ label: "tree", side: "center", meters: 14, block: [0, -10, 1.5, 1.5, 6] }],
+    status: { telemetry: { battery_pct: 18, voltage_v: 10.5 } },
+  }, signal);
+  assert.equal(tracked.previous[1][0], "track");
+  assert.ok(tracked.notes.some((n) => n.includes("Low battery")));
+  assert.ok(tracked.notes.some((n) => n.includes("Low voltage")));
+
+  // Dynamic visual target update redirects active Shadow track leg cleanly.
+  const trackShadow = createShadowSession({
+    steps: tracked.previous,
+    startPoint: { x: 0, z: 4, yaw: 0 },
+    anchor: tracked.anchor,
+  });
+  for (let i = 0; i < 120 && trackShadow.snapshot().remaining > 1; i++) trackShadow.tick(0.1);
+  assert.equal(trackShadow.updateTrackTarget(6, -12), true);
+  let tSnap = trackShadow.snapshot();
+  for (let i = 0; i < 600 && tSnap.running; i++) tSnap = trackShadow.tick(0.05);
+  assert.equal(tSnap.running, false);
+  assert.ok(tSnap.x > 1);
+});

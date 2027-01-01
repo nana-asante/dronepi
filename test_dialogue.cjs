@@ -3,7 +3,7 @@
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 
-const SIMULATION_URL = "http://127.0.0.1:18747/#simulation";
+const SIMULATION_URL = process.env.SIMULATION_URL || "http://127.0.0.1:18747/#simulation";
 const VIEWPORT = { width: 1440, height: 900 };
 const DEFAULT_TIMEOUT_MS = 12000;
 const CHROME_LAUNCH_OPTIONS = {
@@ -77,6 +77,28 @@ async function runDialogueSuite() {
     await installMockSpeechApis(page);
     await page.goto(SIMULATION_URL);
     await page.waitForSelector("#metrics div");
+    if (process.env.TEST_GOAL_CLIMB) {
+      let calls = 0;
+      await page.route("**/api/simulation/interpret", route => {
+        calls++;
+        return route.fulfill({json:{question:"",steps:[{action:"orbit_visible",value:0}],geometry:[],reverse:false}});
+      });
+      await page.fill('input[aria-label="Flight instruction"]', "preview circle around all the buildings in frame");
+      await page.click("#go");
+      await page.waitForFunction(() => document.querySelector("#interpretation").innerText.includes("perimeter"));
+      await page.click("#talk");
+      for (const [phrase, reply, altitude] of [
+        ["Fly up.", /one meter/i, /Altitude 1\.0 meters.* 0\.0 meters from launch/],
+        ["fly up", /half a meter/i, /Altitude 1\.5 meters.* 0\.0 meters from launch/],
+      ]) {
+        await sayAndVerify(page, phrase, reply);
+        await page.waitForFunction(() => document.querySelector("#event").innerText.startsWith("Completed"));
+        await sayAndVerify(page, "status", altitude);
+      }
+      assert.equal(calls, 1);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.click("#talk");
 
     await sayAndVerify(

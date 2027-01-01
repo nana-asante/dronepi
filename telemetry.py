@@ -251,6 +251,7 @@ class Telemetry:
     def _reset(self, state):
         """Reset all flight-controller session state while preserving the status label."""
         with self._lock:
+            self._motor_trace = None
             self.sender = None
             self.standby = False
             self.state = state
@@ -289,13 +290,19 @@ class Telemetry:
             self._reset("Missing dependencies")
             return
 
+        delay = PORT_RETRY_SECONDS
         while not self._stop.is_set():
             try:
                 self._open_and_pump_serial(serial, mav)
             except (OSError, ValueError) as exc:
                 logging.warning("Telemetry unavailable: %s", exc)
+                # A USB device that just disappeared may re-enumerate quickly.
+                # Keep the normal retry interval if it stays unavailable.
+                if self.last is not None:
+                    delay = 0.25
                 self._reset("Port unavailable")
-                self._stop.wait(PORT_RETRY_SECONDS)
+                self._stop.wait(delay)
+                delay = min(PORT_RETRY_SECONDS, delay * 2)
 
     def _open_and_pump_serial(self, serial_mod, mav_mod):
         """Hold one exclusive serial session until disconnected or stopped."""
@@ -365,8 +372,13 @@ class Telemetry:
             self.attempts += 1
             self.next_request = now + STREAM_RETRY_SECONDS
 
+        # Serialize each write with parameter and bench messages without
+        # holding the telemetry lock across the entire subscription burst.
         for group, rate in needed:
-            sender.request_data_stream_send(*target, group, rate, 1)
+            with self._lock:
+                if self.source != target or not self._online(now):
+                    return
+                sender.request_data_stream_send(*target, group, rate, 1)
 
     def _online(self, now):
         """Return True while a valid primary autopilot heartbeat remains fresh."""
@@ -434,6 +446,13 @@ class Telemetry:
                 return
 
             readings = decode_readings(msg)
+            if kind == "SERVO_OUTPUT_RAW" and readings and self._motor_trace:
+                trace = self._motor_trace
+                if 0 <= now - trace["start"] <= MOTOR_TEST_DURATION_SECONDS:
+                    trace["samples"] += 1
+                    for i, value in enumerate(readings.get("servo", ())):
+                        if value is not None:
+                            trace["peak"][i] = max(value, trace["peak"][i] or 0)
             if readings:
                 self.values[kind] = (now, readings)
 
@@ -471,6 +490,11 @@ class Telemetry:
             gps = data.get("fix", 0) >= GPS_3D_FIX
             sample_age = self._sample_ages(fresh, now)
             status_text = self._active_statustext(online, now)
+            trace = self._motor_trace
+            observation = None
+            if trace and MOTOR_TEST_DURATION_SECONDS <= now - trace["start"] < MOTOR_COOLDOWN_SECONDS:
+                observation = dict(sequence=trace["sequence"], samples=trace["samples"],
+                                   peak=list(trace["peak"]), baseline=trace["baseline"])
 
             return {
                 "armed": self.params.armed if online else None,
@@ -485,6 +509,7 @@ class Telemetry:
                 "status_text": status_text,
                 "telemetry": data,
                 "stream_requests": self.attempts,
+                "motor_observation": observation,
                 "fresh_messages": sorted(fresh),
             }
 
@@ -561,6 +586,12 @@ class Telemetry:
 
             self.cooldown = now + MOTOR_COOLDOWN_SECONDS
             self.ack.clear()
+            # Capture controller-reported PWM before browser polling can miss
+            # a short change. This is not a rotation or RPM measurement.
+            stamp, data = self.values.get("SERVO_OUTPUT_RAW", (None, {}))
+            baseline = data.get("servo") if stamp is not None and 0 <= now - stamp <= 1 else None
+            self._motor_trace = dict(start=now, sequence=motor, baseline=baseline,
+                                     samples=0, peak=[None] * SERVO_OUTPUT_COUNT)
             try:
                 # MAV_CMD_DO_MOTOR_TEST: percentage mode, one motor, one second.
                 self.sender.command_long_send(

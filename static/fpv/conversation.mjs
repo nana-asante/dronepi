@@ -88,7 +88,7 @@ function extractQuantities(text) {
 }
 
 /** Verify the model preserved requested number order and never invented numeric parameters. */
-function checkValues(steps, original, context) {
+function checkValues(steps, original, context, reviewed = false) {
   const source = normalizeSpeech(original);
   const explicit = extractQuantities(source);
   const allowed = [...explicit, ...extractQuantities(context)];
@@ -107,6 +107,8 @@ function checkValues(steps, original, context) {
 
   for (const { action, value } of steps) {
     const isFixedDefault =
+      (reviewed && !explicit.length && !allowed.length &&
+        ((["yaw_left","yaw_right"].includes(action) && value === 45) || (action === "takeoff" && value === 1) || (action === "climb_by" && value === 0.5))) ||
       ["return_home", "land"].includes(action) ||
       (action === "hold" && value === 0) ||
       (action === "takeoff" && value === DEFAULT_TAKEOFF_METERS) ||
@@ -171,6 +173,13 @@ function checkActions(steps, original, context) {
   if (/\b(wait|hover|hang out|hang there)\b/.test(text) && !actions.includes("hold")) {
     throw Error("Please clarify where to hover and for how long.");
   }
+}
+
+/** Compile reviewed actions without matching the user's words against command grammar. */
+export function compileGoal(steps, original, prior) {
+  if (!steps.length || steps.length > MAX_PLAN_STEPS) throw Error("Please shorten the plan.");
+  checkValues(steps, original, prior, true);
+  return parse(steps.map(stepToPhrase).join(", "));
 }
 
 /** Validate an AI-proposed plan against strict schema, numeric grounding, and clause parity. */
@@ -417,7 +426,7 @@ async function requestLocalInterpretation(normalized, altitude, prior, signal) {
   return { steps: checkedPlan(result, normalized, prior), model: true };
 }
 
-/** Resolve clarifications, local revisions, casual synonyms, or fall back to local Qwen3. */
+/** Resolve clarifications, local revisions, casual synonyms, or fall back to local Gemma 4. */
 export async function interpret(
   text,
   { altitude, context = "", question = "", previous = [], unit = "", signal },

@@ -396,20 +396,45 @@ export function planLeg(startPose, targetPose, blocks = [], focus = null) {
   return steps;
 }
 
-/** Resolve a target building from natural qualifiers (index, camera side, compass, distance). */
-export function findBuilding(specifier, state, blocks, visible = []) {
+/** Resolve a target building from natural qualifiers (index, camera side, compass, distance, recent). */
+export function findBuilding(specifier, state, blocks, visible = [], recent = []) {
   const buildings = discoverBuildings(blocks);
   if (!buildings.length) return null;
 
   const clean = (specifier || "").toLowerCase().trim();
-  const numMatch = clean.match(/\b(1|2|3|4|first|second|third|fourth)\b/);
+  const numMatch = clean.match(/\b(?:h\s*([1-4])|(1|2|3|4|first|second|third|fourth))\b/);
   if (numMatch) {
-    const wanted = ORDINAL_WORDS[numMatch[1]];
+    const wanted = numMatch[1] ? Number(numMatch[1]) : ORDINAL_WORDS[numMatch[2]];
     return buildings.find((item) => item.index === wanted) || null;
   }
 
-  if (/\b(far|farthest|furthest)\b/.test(clean)) {
-    return [...buildings].sort(
+  if (/\b(behind|back|rear|previous|earlier|passed|last)\b/.test(clean)) {
+    if (Array.isArray(recent) && recent.length) {
+      const sortedRecent = [...recent].sort((a, b) => (b.at || 0) - (a.at || 0));
+      const matched = /\b(behind|back|rear)\b/.test(clean)
+        ? (sortedRecent.find((b) => b.relativeSide === "behind") || sortedRecent[0])
+        : sortedRecent[0];
+      if (matched) {
+        const hit = buildings.find((b) => b.block === matched.block || b.index === matched.index);
+        if (hit) return hit;
+      }
+    }
+    const yawRad = (state.yaw || 0) * DEG_TO_RAD;
+    const fwdX = Math.sin(yawRad);
+    const fwdZ = -Math.cos(yawRad);
+    const behindSorted = [...buildings].sort((a, b) => {
+      const dotA = (a.cx - state.x) * fwdX + (a.cz - state.z) * fwdZ;
+      const dotB = (b.cx - state.x) * fwdX + (b.cz - state.z) * fwdZ;
+      return dotA - dotB;
+    });
+    return behindSorted[0];
+  }
+
+  if (/\b(far|farthest|furthest|distance|distant)\b/.test(clean)) {
+    const pool = visible.length
+      ? buildings.filter((b) => visible.some((v) => v.block === b.block))
+      : buildings;
+    return [...(pool.length ? pool : buildings)].sort(
       (a, b) => Math.hypot(b.cx - state.x, b.cz - state.z) - Math.hypot(a.cx - state.x, a.cz - state.z),
     )[0];
   }
@@ -449,7 +474,7 @@ export function findBuilding(specifier, state, blocks, visible = []) {
 }
 
 /** Plan obstacle-safe perimeter inspection around any building from anywhere on the field. */
-function planBuildingOrbit(building, state, blocks, reverse, finish) {
+export function planBuildingOrbit(building, state, blocks, reverse, finish) {
   const { cx, cz, halfW, halfD } = building;
   const offX = halfW + BUILDING_STANDOFF_M;
   const offZ = halfD + BUILDING_STANDOFF_M;
@@ -540,7 +565,7 @@ function parseGoalSuffixes(text) {
 }
 
 /** Finalize a single-target navigation goal into takeoff, A* route, optional hover/return/land, and notes. */
-function buildTargetGoalPlan(startState, destination, blocks, focus, label, suffixes) {
+export function buildTargetGoalPlan(startState, destination, blocks, focus, label, suffixes) {
   const sim = { x: startState.x, z: startState.z, alt: startState.alt || 0, yaw: startState.yaw || 0 };
   const resolvedAlt = suffixes.targetAlt ?? (sim.alt || DEFAULT_TRANSIT_ALT_M);
   if (resolvedAlt <= 0 || resolvedAlt > altitudeLimit) {
@@ -647,18 +672,18 @@ export function parseGoalRequest(text, state, blocks = [], visible = [], options
       : null;
     const building = visibleChoice
       ? discoverBuildings(blocks).find((item) => item.block === visibleChoice.block)
-      : findBuilding(text, state, blocks, visible);
+      : findBuilding(text, state, blocks, visible, options.recent || []);
     if (building) {
       return planBuildingOrbit(building, state, blocks, mission.reverse, mission.finish);
     }
   }
 
-  // Also handle explicit numbered/cardinal building orbit phrasing like "inspect hangar 2".
+  // Also handle explicit numbered/cardinal/HUD building orbit phrasing like "inspect hangar 2" or "circle h3".
   const directOrbit = normalized.match(
-    /^(?:take off (?:and |then )?)?(?:circle|orbit|inspect|go around|fly around|survey) (?:around )?(?:the )?(.*?\b(?:hangar|building|warehouse)\b(?: [1-4]| first| second| third| fourth)?)(?: (clockwise|counterclockwise))?(?:,?\s*(?:and|then|and then)\s*(return home and land|return home|come back|land))?$/,
+    /^(?:take off (?:and |then )?)?(?:circle|orbit|inspect|go around|fly around|survey) (?:around )?(?:the )?(.*?(?:\b(?:hangar|building|warehouse)\b(?: h?\s*[1-4]| first| second| third| fourth| in the distance| (?:on|to) (?:the |your )?(?:left|right)| behind (?:me|us)| (?:we )?passed(?: earlier)?| earlier| back there)?|\bh\s*[1-4]\b))(?: (clockwise|counterclockwise))?(?:,?\s*(?:and|then|and then)\s*(return home and land|return home|come back|land))?$/,
   );
   if (directOrbit) {
-    const building = findBuilding(directOrbit[1], state, blocks, visible);
+    const building = findBuilding(directOrbit[1], state, blocks, visible, options.recent || []);
     if (!building) throw Error("Specify hangar 1–4, nearest hangar, or left/right building.");
     return planBuildingOrbit(building, state, blocks, directOrbit[2] === "counterclockwise", directOrbit[3]);
   }
@@ -712,10 +737,10 @@ export function parseGoalRequest(text, state, blocks = [], visible = [], options
 
   // 5. Named or spatial building visit / approach goal.
   const buildingGoal = suffixes.body.match(
-    /^(?:go to|fly to|navigate to|head to|travel to|move to|visit|approach|reach|check out|inspect) (?:the )?(.*?\b(?:hangar|building|warehouse)\b(?:\s*(?:1|2|3|4))?)$/,
+    /^(?:(?:go|fly|head) back to|(?:go|fly|navigate|head|travel|move|return) to|visit|approach|reach|check out|inspect) (?:the )?(.*?(?:\b(?:hangar|building|warehouse)\b(?:\s*(?:h?\s*(?:1|2|3|4)|in the distance|distant|(?:on|to) (?:the |your )?(?:left|right)|behind (?:me|us)|(?:we )?passed(?: earlier)?|earlier|back there))?|\bh\s*[1-4]\b))$/,
   );
   if (buildingGoal) {
-    const building = findBuilding(buildingGoal[1], state, blocks, visible);
+    const building = findBuilding(buildingGoal[1], state, blocks, visible, options.recent || []);
     if (!building) throw Error("Specify hangar 1–4 or nearest/left/right building.");
     const standoff = standoffPointForBuilding(state, building, suffixes.targetAlt ?? (state.alt || DEFAULT_TRANSIT_ALT_M), blocks);
     return buildTargetGoalPlan(state, standoff, blocks, building, `Visit ${building.label}`, suffixes);
@@ -837,6 +862,7 @@ export function findTargetWaypoint(state, step) {
   }
   const [key, v1, v2, v3] = step;
   if (key === "goto") return { x: v1, z: v2, alt: v3 };
+  if (key === "track") return { x: v1, z: v2, alt: v3 };
   if (key === "inspect") return { x: v2, z: v3, alt: state.alt };
   if (key === "home") return { x: launch.x, z: launch.z, alt: state.alt };
   if (key === "land") return { x: state.x, z: state.z, alt: 0 };
@@ -907,7 +933,7 @@ export function createSupervisor() {
       checkTimer = 0;
 
       const head = queue[0];
-      if (!head || ["takeoff", "hold", "land", "q", "e", "heading"].includes(head[0])) {
+      if (!head || ["takeoff", "hold", "land", "q", "e", "heading", "rotate", "motors", "stabilize"].includes(head[0])) {
         return null;
       }
 

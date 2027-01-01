@@ -16,6 +16,12 @@ dir="$HOME/Library/Application Support/F450"
 label=local.f450.browser
 plist="$HOME/Library/LaunchAgents/$label.plist"
 mkdir -p "$dir" "$HOME/Library/LaunchAgents"
+# Clone the packaged assets on APFS so the Pi radio remains available for video.
+staged=$(mktemp -d "$dir/assets.XXXXXX")
+cp -cR ../../static/fpv "$staged/fpv"
+if [[ -d "$dir/fpv" ]]; then mv "$dir/fpv" "$staged/previous"; fi
+mv "$staged/fpv" "$dir/fpv"
+install -m 644 skill_store.py whisper_service.py outdoor.py spatial_service.py flight_assets.py camera-worker.js monitor.js monitor.py "$dir/"
 install -m 700 cockpit.py "$dir/cockpit.py"
 install -m 700 handoff.py "$dir/handoff.py"
 install -m 644 ../../sim_language.py "$dir/sim_language.py"

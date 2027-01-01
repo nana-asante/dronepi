@@ -127,6 +127,23 @@ class MonitorTest(unittest.TestCase):
             self.assertIsNone(data["telemetry"]["current_a"])
             self.assertFalse(select.select([master], [], [], 0.1)[0])
 
+    def test_reconnect_after_usb_loss(self):
+        monitor = Telemetry("simulated")
+        delays = []
+        def pump(*args):
+            if not delays:
+                monitor.last = time.monotonic()
+            raise OSError("simulated USB disconnect")
+        def wait(delay):
+            delays.append(delay)
+            self.assertFalse(monitor.snapshot()["flight_controller"])
+            self.assertIsNone(monitor.sender)
+            if len(delays) == 4:
+                monitor._stop.set()
+        with patch.object(monitor, "_open_and_pump_serial", pump), patch.object(monitor._stop, "wait", wait):
+            monitor._read()
+        self.assertEqual(delays, [0.25, 0.5, 1.0, 1.5])
+
     def test_stream_requests(self):
         """Verify request_streams emits all six ArduCopter MAV_DATA_STREAM subscriptions."""
         master, monitor = self._open_pty_monitor(request_streams=True)
